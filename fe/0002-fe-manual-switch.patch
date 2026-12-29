@@ -1,0 +1,7 @@
+--- a/app-android/app/src/full/assets/root/oneios_root.sh
++++ b/app-android/app/src/full/assets/root/oneios_root.sh
+@@ -2950,3 +2950,3 @@
+     (
+-        ONEIOS_APP=1 ONEIOS_ACK_EXPERIMENTAL=1 "$BB" nsenter -t 1 -m -- "$BB" setsid /system/bin/sh "$STAGE/oneios_switch.sh" ||
++        ONEIOS_APP=1 ONEIOS_ACK_EXPERIMENTAL=1 "$BB" nsenter -t 1 -m -- "$BB" setsid /system/bin/sh "$STAGE/oneios_switch.sh" --fe-session ||
+             echo "!!! Switch launcher exited with status $?"
