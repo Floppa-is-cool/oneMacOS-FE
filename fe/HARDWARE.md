@@ -1,12 +1,14 @@
-# OneMacOS-FE 2 | Tablet-only test and rollback
+# OneMacOS-FE 3 | Tablet-only test and rollback
 
 **This is an experimental first-device trial. No SM-X520 boot or return has been verified.** No PC or ADB is required. Stop at any refusal, GPU fault, unexpected heat, artifact or failed return. Have a backup. Keep the hardware buttons accessible. Save all open work before switching.
 
 ## 1. Install
 
-Use only the Wi-Fi SM-X520 (gts10fewifi), stock One UI and Samsung GPU driver, existing temporary root with su, and a root manager providing BusyBox and resetprop at the upstream locations. The APK does not grant root. Leave other OneOS or OneiOS sessions closed. The app requires a fresh /data/local/tmp/oneios directory or an FE 2 stage it owns. It refuses to overwrite an older CLI or unrelated installation.
+Use only the Wi-Fi SM-X520 (gts10fewifi), stock One UI and Samsung GPU driver, existing temporary root with su, and a root manager providing BusyBox and resetprop at the upstream locations. The APK does not grant root. Leave other OneOS or OneiOS sessions closed. The app requires a fresh /data/local/tmp/oneios directory or a verified FE 2 or FE 3 stage it owns. It refuses to overwrite an older CLI or unrelated installation.
 
-Download OneMacOS-FE-2.apk from the GitHub prerelease. Verify its SHA-256 against SHA256SUMS with a trusted Android file hashing tool. Install the APK and open OneMacOS-FE. The ARM64 runtime is inside. No separate runtime import or image download is needed. Check both volume keys, the Side key, Wi-Fi, sound and touch in Android. Record the Android build. Connect USB input devices if available.
+**Updating FE 2** — Return to Android and let any preparation finish. Install the new APK over FE 2, then tap **Set up and check GPU** again. The app verifies the old runtime and stages the new one without deleting the macOS root or scratch downloads. Do not select **Remove FE runtime and guest** to update.
+
+Download OneMacOS-FE-3.apk from the GitHub prerelease. Verify its SHA-256 against SHA256SUMS with a trusted Android file hashing tool. Install the APK and open OneMacOS-FE. The ARM64 runtime is inside. No separate runtime import or image download is needed. Check both volume keys, the Side key, Wi-Fi, sound and touch in Android. Record the Android build. Connect USB input devices if available.
 
 ## 2. First device test with Android active
 
@@ -23,7 +25,7 @@ This checks Vulkan pixel output and buffer import. It cannot certify a Metal app
 
 ## 3. Prepare the guest on the tablet
 
-Only after a clean graphics check, tap **Download and prepare macOS**. Keep the tablet cool, awake and connected to reliable Wi-Fi, with at least 65,000,000 KiB free on /data plus headroom. The app keeps the screen awake while visible. Preparation may stop if Android kills the app. Retry setup after interruption. A prepared root skips the download step on reopening.
+Only after a clean graphics check, tap **Download and prepare macOS**. Keep the tablet cool, awake and connected to reliable Wi-Fi, with at least **60 GB** available on /data when preparation starts. This means 60,000,000,000 bytes (58,593,750 KiB) after staging the runtime. Extra space is recommended because peak usage on the tablet remains unmeasured. The app keeps the screen awake while visible. Preparation may stop if Android kills the app. Retry setup after interruption. A prepared root skips the download step on reopening.
 
 The OneiOS root helper runs prepare-macos. It selects four members totaling about 13.7 GB from Apple's UniversalMac 27.2.1 (26B131) restore IPSW, installs MacBookAir10,1 via fwprep, copies the macOS guest bundle, audio HAL and helpers, and validates the root. Do not share the downloaded system files. If preparation fails, save the report. Leave the stock driver and config intact.
 

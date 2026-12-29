@@ -142,7 +142,7 @@ before `lipo` joins them. Keep those files alongside the executable when staging
 
 The OneOS app's OneMacOS page sets macOS up on the phone with no computer. Its root verb `prepare-macos` runs
 `oneios-tool phone ikernel prepare-macos --local "$STAGE"` with the staged runtime's `bin/oneios-tool`. That
-downloads the four IPSW members with `remotezip`, needs 65 GB free on `/data`, and builds
+downloads the four IPSW members with `remotezip`, needs 60 decimal GB free on `/data`, and builds
 `$STAGE/ikernel-macos-root`. The iOS `ikernel-root` and `image/` stay as they are.
 
 On the [S26 Ultra in #648](https://github.com/akshaynexus/OneiOS/issues/648), runtime 0.1.124

@@ -1,6 +1,6 @@
-# Building the FE 2 app with the paired 0.1.125-fe1 runtime
+# Building the FE 3 app with the paired 0.1.125-fe3 runtime
 
-Use the full OneMacOS-FE-source.tar.zst release asset, or clone the tagged repository and run `git submodule update --init app external/ikernel-oneios`. GitHub's automatic archives omit submodules. It contains the OneiOS tree, the pinned OneOS app and iDroid trees and both FE patches. Optional iOS authentication and installer submodules are unused. The runtime manifest records the FE code commit bb671c45a24ea3a4e7cfad9d920074e19176747f. The public snapshot has new commit IDs. FE 2 retains the fe1 ARM64 bytes and adds an on-device installer and launcher. See REPORT.md for provenance. For a changed tree, record your own commit and dirty status when generating the manifest.
+Use the full OneMacOS-FE-source.tar.zst release asset, or clone the tagged repository and run `git submodule update --init app external/ikernel-oneios`. GitHub's automatic archives omit submodules. It contains the OneiOS tree, the pinned OneOS app and iDroid trees and both FE patches. Optional iOS authentication and installer submodules are unused. The runtime manifest records the FE code commit fe79835423d62571d9dcb98f24432760f760e522. FE 3 rebuilds the Android preparation tool to use a 60 GB minimum and keeps the existing guest payload. See REPORT.md for provenance. For a changed tree, record your own commit and dirty status when generating the manifest.
 
 Run the Bash blocks in one non-root Linux x86-64 shell, starting in the extracted OneMacOS-FE directory. Use a new build directory outside the sources. The build reuses the official pinned prebuilt guest and GPU libraries. Rebuilding those components from scratch is a separate upstream workflow in docs/building.md and docs/port-handoff/gpu-patches.md. No Apple restore image is used to compile these artifacts.
 
@@ -50,14 +50,15 @@ aarch64-linux-android33-clang -std=c17 -O2 -Wall -Wextra -Werror fe/x520.c -o "$
 cp -a "$B/base/"{LICENSE,LICENSE.ikernel} "$R/"
 { cat fe/NOTICE; echo; cat "$B/base/NOTICE"; } >"$R/NOTICE"
 cp -a "$B/base/lib/"{guest-mac,libreims_vgpu.so,LICENSES.ikernel-gpu.txt,oneios-display.dex,devices.json,checks.json,switches.json} "$R/lib/"
-cp -a "$B/base/bin/"{*ctl,lib*.so,oneios-audio,oneios-net.sh,oneios-display,oneios-drm-blit,oneios-encoder,oneios-tool,reims-vgpu-compile} "$R/bin/"
+cp -a "$B/base/bin/"{*ctl,lib*.so,oneios-audio,oneios-net.sh,oneios-display,oneios-drm-blit,oneios-encoder,reims-vgpu-compile} "$R/bin/"
+CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_OPT_LEVEL=1 "$T" build package phone-tool 0.1.125-fe3 "$R"
 cp CREDITS.md "$R/"
 cp fe/xnuhost.conf "$R/lib/x520.conf"
 cp runtime/scripts/oneios_{switch,return}.sh "$R/scripts/"
 chmod 755 "$R"/scripts/*.sh
 sh runtime/package/elf-check.sh --api 33 "$R"
 "$T" package check "$R"
-"$T" package manifest "$R" 0.1.125-fe1 bb671c45a24ea3a4e7cfad9d920074e19176747f 0 0.4.74 0
+"$T" package manifest "$R" 0.1.125-fe3 fe79835423d62571d9dcb98f24432760f760e522 0 0.4.74 0
 ```
 
 A warning about the missing virglrenderer/drm2kgsl hosted XNU renderer is expected with this source subset. The native iKernel path uses the separate ikernel-gpuhost and libreims_vgpu.so. Keep the two Rust subprojects' own linker settings.
@@ -100,7 +101,7 @@ aapt2 compile --dir fe/android/res -o "$A/res.zip"
 aapt2 link -I "$J" --manifest fe/android/AndroidManifest.xml -o "$A/base.apk" "$A/res.zip"
 javac -proc:none --release 17 -cp "$J:$B/model.jar:$stdlib" -d "$A/classes" fe/android/*.java "$A/Pins.java"
 keytool -genkeypair -alias androiddebugkey -keystore "$B/fe.keystore" -keyalg RSA -keysize 3072 -dname 'CN=OneMacOS-FE Local Test' -validity 3650
-out=$O/OneMacOS-FE-2.apk
+out=$O/OneMacOS-FE-3.apk
 (
   cd "$A"
   jar cf ui.jar -C classes .
