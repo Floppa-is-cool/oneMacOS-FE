@@ -10,6 +10,8 @@
 #
 #   oneios_switch.sh            the session (preflight, stop, start xnuhost)
 #   oneios_switch.sh --check    the preflight only; changes nothing
+#   oneios_switch.sh --fe-preflight   exact SM-X520, Metal + offscreen Vulkan, no guest or session
+#   oneios_switch.sh --fe-session     manual only, repeats FE checks and full upstream preflight
 # The first iKernel switch prepares an absent V54 root while One UI still runs.
 # --check only validates an installed root or the inputs for that preparation.
 # An installed 24B156 or 24C69 iKernel root can run after hosted image removal.
@@ -838,7 +840,7 @@ read_host_info() {
     # Keep the automatic app handshake and GPU checks when a phone gains a named iKernel-only profile.
     host_profile=${HOST_INFO#host-info: device=}
     case "${host_profile%% *}" in
-        automatic|galaxy-s22|redmagic-11-pro-plus)
+        automatic|galaxy-s22|redmagic-11-pro-plus|galaxy-tab-s10-fe-wifi)
             [ "$HOST_RC" = 0 ] || refuse "host profile detection failed"
             case "${host_profile#* }" in
                 "takeover=untested engine=ikernel metal=required "*) AUTOMATIC=1 ;;
@@ -1493,6 +1495,40 @@ metal_preflight_failure() {
     refuse "hardware Metal preflight failed: ${_m_reason:-ikernel-gpuhost --check-metal exited $_m_rc}"
 }
 
+# The FE artifact is paired with an exact configuration. Never use a fallback
+# phone, alternate driver, hosted image or a cached verdict for this tablet.
+fe_guard() {
+    [ "$P_MODEL:$P_DEVICE" = SM-X520:gts10fewifi ] || refuse "FE requires SM-X520 / gts10fewifi"
+    case "$(printf %s "$P_SOC" | tr '[:upper:]' '[:lower:]')" in
+        s5e8855|exynos1580|"exynos 1580") ;;
+        *) refuse "FE requires Exynos 1580" ;;
+    esac
+    _fc="$STAGE/config/xnuhost.conf"
+    root_only "$STAGE/config" && root_only "$_fc" &&
+        cmp -s "$_fc" "$STAGE/runtime/lib/x520.conf" || refuse "install the paired FE config"
+    [ ! -e "$STAGE/image" ] || refuse "FE needs a dedicated macOS stage"
+    [ "$AUTOMATIC" = 1 ] && [ "${host_profile%% *}" = galaxy-tab-s10-fe-wifi ] ||
+        refuse "FE hardware profile missing"
+    command -v timeout >/dev/null 2>&1 || refuse "timeout unavailable"
+    unset VK_DRIVER_FILES VK_ICD_FILENAMES VK_INSTANCE_LAYERS VK_LAYER_PATH LD_PRELOAD LD_LIBRARY_PATH
+    unset IDROID_VULKAN_DRIVER_DIR IDROID_VULKAN_HOOK_DIR IDROID_VULKAN_ADAPT IDROID_VULKAN_HIDE_EXTENSIONS IDROID_VULKAN_HIDE_FEEDBACK_LOOP
+    _fe_temp=$(cat "$T/sys/class/power_supply/battery/temp" 2>/dev/null)
+    case "$_fe_temp" in *[!0-9]*|"") refuse "FE battery temperature unavailable" ;; esac
+    [ "$_fe_temp" -lt 550 ] || refuse "FE battery at or above 55 C"
+    if [ -z "$T" ] && pidof ikernel xnuhost >/dev/null 2>&1; then refuse "return to Android before probing"; fi
+}
+fe_render_check() {
+    printf '%s\n' "$_m_gpu" | grep -Eq '^reims-vgpu: hardware Metal via Vulkan on (Samsung )?Xclipse 540([^0-9]|$)' ||
+        refuse "Reims did not identify Xclipse 540"
+    _fe_bin="$STAGE/runtime/bin/x520"
+    [ -x "$_fe_bin" ] && root_only "$_fe_bin" || refuse "missing FE Vulkan probe"
+    _fe_out=$(timeout -k 2 20 "$_fe_bin" </dev/null 2>&1)
+    _fe_rc=$?
+    printf '%s\n' "$_fe_out"
+    [ "$_fe_rc" = 0 ] && printf '%s\n' "$_fe_out" | grep -Fxq 'FE Vulkan probe OK' ||
+        refuse "FE pixel, synchronization or DRM check failed"
+}
+
 metal_preflight_check() {
     [ "$AUTOMATIC" = 1 ] || [ "${ONEIOS_REQUIRE_METAL:-0}" = 1 ] || return 0
     _gh="$STAGE/runtime/bin/ikernel-gpuhost"
@@ -1521,6 +1557,7 @@ metal_preflight_check() {
     esac
     _m_tmo=""
     command -v timeout >/dev/null 2>&1 && _m_tmo="timeout 10"
+    if [ "${host_profile%% *}" = galaxy-tab-s10-fe-wifi ]; then _m_tmo="timeout -k 2 10"; fi
     if [ -n "$_drv_dir" ]; then
         _m_out=$(ONEIOS_REQUIRE_METAL=1 LD_LIBRARY_PATH="$_ld" $_m_tmo "$_gh" --check-metal --driver "$_drv_dir" </dev/null 2>&1)
         _m_rc=$?
@@ -1533,6 +1570,7 @@ metal_preflight_check() {
     printf '%s\n' "$_m_out" | grep -Fxq 'gpu-host: hardware Metal ready' ||
         refuse "hardware Metal preflight failed: ikernel-gpuhost --check-metal did not confirm readiness"
     _m_gpu=$(printf '%s\n' "$_m_out" | grep -m1 '^reims-vgpu: hardware Metal via Vulkan on ' || true)
+    if [ "${host_profile%% *}" = galaxy-tab-s10-fe-wifi ]; then fe_render_check; fi
     if [ -n "$_m_gpu" ]; then
         echo "Hardware Metal preflight: ok (${_m_gpu#reims-vgpu: })"
     else
@@ -3028,6 +3066,21 @@ case "$MODE" in
             sleep 1; t=$((t + 1))
         done
         ;;
+    --fe-preflight)
+        # Reach this before looking for a guest. There is no session fall-through.
+        [ -n "$T" ] || [ "$(id -u)" = 0 ] || refuse "root required"
+        P_MODEL=$(getprop ro.product.model)
+        P_DEVICE=$(getprop ro.product.device)
+        P_SOC=$(getprop ro.soc.model)
+        root_only "$STAGE" && root_only "$STAGE/runtime" || refuse "unsafe stage"
+        check_list runtime full
+        read_host_info "$STAGE/runtime/bin/xnuhost"
+        fe_guard
+        engine_pick
+        metal_preflight_check
+        echo "FE PREFLIGHT OK"
+        exit 0 ;;
+    --fe-session) ;;
     session|--check) ;;
     *) echo "usage: oneios_switch.sh [--check]"; exit 3 ;;
 esac
@@ -3057,6 +3110,17 @@ command -v sha256sum >/dev/null 2>&1 || refuse "no sha256sum"
 P_MODEL=$(getprop ro.product.model)
 P_DEVICE=$(getprop ro.product.device)
 P_SOC=$(getprop ro.soc.model)
+if [ "$MODE" = --fe-session ] || [ -f "$STAGE/runtime/lib/x520.conf" ] ||
+   [ "$P_MODEL" = SM-X520 ] || [ "$P_DEVICE" = gts10fewifi ]; then
+    case "$MODE" in
+        --check|--fe-session) ;;
+        *) refuse "FE requires a separate manually requested session after device validation" ;;
+    esac
+    QUICK=0
+    FE_REQUIRED=1
+else
+    FE_REQUIRED=0
+fi
 S24U=0
 case "$P_MODEL" in SM-S928*) ;; *) S24U=1 ;; esac
 [ "$P_DEVICE" = e3q ] && [ "$P_SOC" = SM8650 ] || S24U=1
@@ -3103,6 +3167,11 @@ fi
 
 # The stage first: without a runtime that has xnuhost, that one line is the answer.
 stage_checks
+if [ "$FE_REQUIRED" = 1 ]; then
+    fe_guard
+    [ "$I_FORMAT" = ikernel-macos ] && grep -Fq '<string>26B131</string>' "$_mp" ||
+        refuse "FE needs macOS 27.2.1 (26B131)"
+fi
 [ -z "$HOST_INFO" ] || echo "Host profile: $HOST_INFO"
 # The Galaxy A56: OneiOS has a GPU path there only for iOS 16.5 (20F66, its galaxy-a56
 # host row: gpu=2d). Another image (iOS 27, 24A446) is warned, never refused (the

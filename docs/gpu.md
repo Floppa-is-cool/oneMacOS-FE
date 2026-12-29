@@ -3919,3 +3919,7 @@ bytes a row whatever its pitch, so the `galaxy-s24-exynos` row's `ONEIOS_SCANOUT
 framebuffer as wide as the pitch (1088) and lets the plane's 1080-wide source rectangle crop the padding. Before the
 modeset the row also turns off the CRTC and the planes One UI's composer left on it. Phone-booted on an SM-S921B:
 a clean picture at 120 Hz.
+
+## Xclipse 540 on SM-X520
+
+See the [FE preflight](../fe/README.md) for stock Vulkan identity checks, hardware Metal creation, off-screen color and synchronization checks, and Exynos PRIME import. The existing iDroid optimization is unchanged.
