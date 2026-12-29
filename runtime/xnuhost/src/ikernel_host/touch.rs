@@ -1120,6 +1120,7 @@ pub const fn pen_mode_label(mode: PenMode) -> &'static str {
     match mode {
         PenMode::StylusWire => "StylusHover",
         PenMode::TouchCompat => "TouchCompat",
+        PenMode::DesktopPointer { .. } => "DesktopPointer",
     }
 }
 
@@ -1348,7 +1349,7 @@ fn read_main(
                             let sent = panel.send(frame);
                             if sent && first_touch {
                                 first_touch = false;
-                                logi!("ikernel: input: first touch frame from {} sent to iOS", d.path);
+                                logi!("ikernel: input: first touch frame from {} sent to guest", d.path);
                             }
                             if sent && mode == DisplayPower::On {
                                 if let Some(k) = &boost {

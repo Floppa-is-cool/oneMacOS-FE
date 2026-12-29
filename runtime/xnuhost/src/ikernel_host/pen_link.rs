@@ -181,6 +181,8 @@ pub fn button_available() -> bool {
 pub enum PenMode {
     /// Emit standard `IDTM` + `IDTC` records on slot [`PEN_TOUCH_SLOT`] (rollback without `ikernel` `IDPN` support).
     TouchCompat,
+    /// macOS absolute pointer. Hover moves, the tip presses, barrel with tip selects secondary click.
+    DesktopPointer { rotate_deg: u32 },
     /// Emit `IDTM` + 40-byte `IDPN` stylus records (full hover, pressure, tilt, barrel, eraser).
     #[default]
     StylusWire,
@@ -329,6 +331,13 @@ impl PenBridgeSink {
         st.button_events.clear();
         let mut bytes = Vec::new();
         match st.mode {
+            PenMode::DesktopPointer { .. } => {
+                if st.touch_down {
+                    st.touch_down = false;
+                    bytes.extend_from_slice(&wire::time(now_ns));
+                    bytes.extend_from_slice(&wire::pointer(0, true, st.last_xy.0, st.last_xy.1));
+                }
+            }
             PenMode::TouchCompat => {
                 if st.touch_down {
                     st.touch_down = false;
@@ -362,7 +371,7 @@ impl EventSink for PenBridgeSink {
             (EV_KEY, BTN_TOUCH) => st.cur.touch = value != 0,
             (EV_KEY, BTN_STYLUS) => {
                 let down = value != 0;
-                if down != st.cur.barrel {
+                if down != st.cur.barrel && !matches!(st.mode, PenMode::DesktopPointer { .. }) {
                     // A single read can contain several reports. Do not combine or reorder their edges.
                     st.button_events.push(if down { PenButtonEvent::Down } else { PenButtonEvent::Up });
                 }
@@ -383,6 +392,26 @@ impl EventSink for PenBridgeSink {
                 let rec = PenWireRecord::from_sample(&st.cur);
                 let ts = st.time_ns;
                 match st.mode {
+                    PenMode::DesktopPointer { .. } => {
+                        // Source already rotated the digitizer. Never jump to (0,0) on proximity loss.
+                        if st.cur.in_range || st.touch_down {
+                            if st.cur.in_range {
+                                st.last_xy = (rec.x, rec.y);
+                            }
+                            let (x, y) = st.last_xy;
+                            st.saw_touch = true;
+                            st.touch_down = st.cur.touch;
+                            let buttons = if !st.cur.touch {
+                                0
+                            } else if st.cur.barrel {
+                                2
+                            } else {
+                                1
+                            };
+                            st.out.extend_from_slice(&wire::time(ts));
+                            st.out.extend_from_slice(&wire::pointer(buttons, true, x, y));
+                        }
+                    }
                     PenMode::TouchCompat => {
                         let phase = if st.cur.touch && !st.touch_down {
                             st.touch_down = true;
@@ -438,6 +467,18 @@ pub struct PenConfig {
     pub panel_height: u32,
     /// Wire encoding mode into `ikernel`'s panel link.
     pub mode: PenMode,
+}
+
+fn pen_rotation(cfg: &PenConfig, device: &Device) -> (u32, &'static str) {
+    let auto = pen::rotation(cfg.rotate, device, cfg.panel_width, cfg.panel_height);
+    // A portrait digitizer needs the same transform as the touchscreen. Some pens
+    // already report landscape coordinates. Keep their zero turn and any user override.
+    match cfg.mode {
+        PenMode::DesktopPointer { rotate_deg: turn @ (90 | 270) } if cfg.rotate.is_none() && auto.0 != 0 => {
+            (turn, "macOS display turn")
+        }
+        _ => auto,
+    }
 }
 
 impl Default for PenConfig {
@@ -508,7 +549,7 @@ impl PenReader {
             return None;
         };
 
-        let (rot, why_rot) = pen::rotation(cfg.rotate, &device, cfg.panel_width, cfg.panel_height);
+        let (rot, why_rot) = pen_rotation(&cfg, &device);
         let desc = pen::describe(&device);
         let device_name = device.name.clone();
         let device_path = device.path.clone();
@@ -613,6 +654,7 @@ fn read_main(
     source.set_panel(cfg.panel_width, cfg.panel_height);
     source.read_state = Some(pen::read_state);
 
+    let mut first_pointer = matches!(cfg.mode, PenMode::DesktopPointer { .. });
     let mut raw_events = [InputEvent::default(); 64];
     let mut converted = Vec::with_capacity(64);
 
@@ -656,7 +698,10 @@ fn read_main(
 
         let (bytes, saw_touch, button_events) = sink.drain();
         if !bytes.is_empty() {
-            panel.send(&bytes);
+            if panel.send(&bytes) && first_pointer {
+                first_pointer = false;
+                logi!("ikernel: pen: first pointer frame sent to guest");
+            }
             if saw_touch {
                 on_touch();
             }
@@ -788,6 +833,32 @@ mod tests {
         let rm = PenWireRecord::from_sample(&sm);
         assert!((rm.x - 0.5).abs() < 0.01);
         assert_eq!(rm.tilt_x, -30.0);
+    }
+
+    #[test]
+    fn x520_mac_pen_pointer_hover_press_lift_and_stop() {
+        let mode = PenMode::DesktopPointer { rotate_deg: 270 };
+        let mut cfg = PenConfig { panel_width: 2304, panel_height: 1440, mode, ..Default::default() };
+        let mut dev = s24u_pen_device();
+        assert_eq!(pen_rotation(&cfg, &dev).0, 270);
+        dev.axis.swap(X, Y);
+        assert_eq!(pen_rotation(&cfg, &dev).0, 0);
+        cfg.rotate = Some(180);
+        assert_eq!(pen_rotation(&cfg, &dev).0, 180);
+        let sink = PenBridgeSink::new(mode);
+        sink.event(EV_ABS, ABS_X, XY_MAX);
+        sink.event(EV_KEY, BTN_TOOL_PEN, 1);
+        for (code, v, buttons) in
+            [(BTN_TOUCH, 0, 0), (BTN_TOUCH, 1, 1), (BTN_TOUCH, 0, 0), (BTN_STYLUS, 1, 0), (BTN_TOUCH, 1, 2)]
+        {
+            sink.event(EV_KEY, code, v);
+            sink.event(EV_SYN, SYN_REPORT, 0);
+            let (bytes, active, edges) = sink.drain();
+            assert!(active && edges.is_empty());
+            assert_eq!(bytes, [wire::time(0), wire::pointer(buttons, true, 1.0, 0.0)].concat());
+        }
+        assert_eq!(sink.release_on_stop(12), [wire::time(12), wire::pointer(0, true, 1.0, 0.0)].concat());
+        assert!(sink.release_on_stop(13).is_empty());
     }
 
     #[test]

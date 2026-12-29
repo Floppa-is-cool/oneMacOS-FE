@@ -477,7 +477,10 @@ impl Bridge {
                 mirror: self.paths.pen_mirror,
                 panel_width: self.paths.panel_width.max(1),
                 panel_height: self.paths.panel_height.max(1),
-                mode: super::touch::pen_mode_from_env(),
+                mode: match super::touch::active_wire_mode() {
+                    super::touch::TouchWireMode::TouchMouse { rotate_deg } => PenMode::DesktopPointer { rotate_deg },
+                    _ => super::touch::pen_mode_from_env(),
+                },
             };
             let pen_volume = self.volume.clone();
             let on_pen_mute = Box::new(move || {

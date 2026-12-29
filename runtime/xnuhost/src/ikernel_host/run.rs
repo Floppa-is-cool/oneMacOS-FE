@@ -872,7 +872,8 @@ pub fn main(config: &Config) -> i32 {
         carplay_encoder_sim: config.encoder == crate::config::Encoder::Sim,
         bt_sim: config.bluetooth == crate::config::Bluetooth::Sim,
         bt_disabled: config.bluetooth == crate::config::Bluetooth::Virtual,
-        pen_enabled: !is_macos && config.pen == crate::config::Pen::Auto,
+        pen_enabled: config.pen == crate::config::Pen::Auto
+            && (!is_macos || (profile == "galaxy-tab-s10-fe-wifi" && s.input == InputModeSetting::TouchMouse)),
         pen_rotate: config.pen_rotate.degrees(),
         pen_mirror: config.pen_mirror,
         panel_width: panel.width,
