@@ -14,6 +14,7 @@ final class Stage implements AutoCloseable {
     private static final String H = "bin/oneios_root.sh";
     private static final String FE2_LIST = "00109af111ac4eb12cc53ca84d1d1a108ffafab5ff58ce33b3a22bf7e93f40cf";
     private static final String FE3_LIST = "cf3686e02f58d537fc64b19646554b78e5ed33a3575a130d400f228a7fd27d04";
+    private static final String FE4_LIST = "8915aaf117b20413276f352acd64aac6164239b4b7b2827cdcd90c7bf1acfe9e";
     private static final String ROOT =
         "set -eu\numask 077\n[ \"$(id -u)\" = 0 ] || { echo 'Temporary root required'; exit 2; }\n"
         + "[ \"$(getprop ro.product.model):$(getprop ro.product.device)\" = SM-X520:gts10fewifi ] || exit 2\n"
@@ -125,7 +126,7 @@ final class Stage implements AutoCloseable {
     private String run(String script, String expected) throws Exception {
         return run(script, Collections.emptyList(), expected);
     }
-    // FE 2 and FE 3 used the same root helper, switch and config. Verify before changing either marker.
+    // FE 2 through FE 4 used the same root helper and switch. Verify before changing either marker.
     // The existing installer replaces runtime/ only. Never remove the guest or scratch directory.
     private String upgrade(String priorList) {
         return "if [ -f .fe-owner ] && [ ! -L .fe-owner ] && [ \"$(cat .fe-owner)\" = " + priorList
@@ -145,7 +146,7 @@ final class Stage implements AutoCloseable {
         String status = run(ROOT + "if [ ! -e \"$s\" ] && [ ! -L \"$s\" ]; then\n"
                 + " if pidof xnuhost ikernel >/dev/null; then exit 2; fi\n"
                 + " mkdir -m 700 \"$s\"\n" + ENTER + " echo " + Pins.LIST + " > .fe-owner\nfi\n" + ENTER
-                + IDLE + upgrade(FE2_LIST) + upgrade(FE3_LIST) + OWN
+                + IDLE + upgrade(FE2_LIST) + upgrade(FE3_LIST) + upgrade(FE4_LIST) + OWN
                 + "if [ -e .fe-installed ]; then echo '@@INSTALLED'; fi\necho '@@STAGE'",
             "@@STAGE");
         if (status.contains("@@INSTALLED\n")) {
@@ -171,7 +172,7 @@ final class Stage implements AutoCloseable {
             payload.add(path);
         }
         cmd.append("sh " + H + " finish runtime " + files.size()
-            + " 0.1.125-fe4 1 bin/xnuhost 1 0 none none none </dev/null\n"
+            + " 0.1.125-fe5 1 bin/xnuhost 1 0 none none none </dev/null\n"
             + verify("runtime.sha256", Pins.LIST) + verify("oneios_switch.sh", Pins.SWITCH)
             + "cp runtime/lib/x520.conf config/xnuhost.conf\nchmod 600 config/xnuhost.conf\n"
             + "touch .fe-installed\necho '@@RUNTIME'");
@@ -195,11 +196,11 @@ final class Stage implements AutoCloseable {
             throw new IOException("Incomplete hardware or macOS evidence");
     }
     void switchAfterConfirmation() throws Exception {
-        run(paired + IDLE + "sh " + H + " switch 4 1 takeover ikernel-metal", "@@OK switch");
+        run(paired + IDLE + "sh " + H + " switch 5 1 takeover ikernel-metal", "@@OK switch");
     }
     void logs() throws Exception {
-        // The latest host log stays in session/ until the next switch. Keep early scanout
-        // metadata visible in the 18-line report even after a long return to Android.
+        // The latest host log stays in session/ until the next switch. Keep startup and
+        // recent failures separately so frame timing messages cannot bury launch evidence.
         run(paired + "[ ! -L session ] || exit 2\nfor f in switch.log session/xnuhost.log return.log; do\n"
                 + (" if [ -f \"$f\" ] && [ ! -L \"$f\" ]; then echo \"$f\"; tail -n 40 \"$f\"; "
                     + "fi\ndone\n")
@@ -207,7 +208,21 @@ final class Stage implements AutoCloseable {
                 + " echo 'Guest display at startup'\n"
                 + " head -c 4194304 \"$f\" | LC_ALL=C tr -d '\\000' | LC_ALL=C grep -E "
                 + "'ikernel: (guest OS macOS, desktop|scanout: (.*framebuffers as wide as their pitch"
-                + "|imported buffer|cannot import buffer|first flip committed))' | head -n 12 | cut -c1-320\n"
+                + "|imported buffer|cannot import buffer|first flip committed))' | head -n 5 | cut -c1-320\n"
+                + " echo 'Input and memory policy'\n"
+                + " head -c 4194304 \"$f\" | LC_ALL=C tr -d '\\000' | LC_ALL=C grep -E "
+                + "'oneios inner: cgroup .*memory.swap|ikernel: (input .+ touch|input: (no touchscreen|touch rotate)"
+                + "|pen: (/dev/input|off))|brightness: (touch|pen):' | head -n 10 | cut -c1-320\n"
+                + " recent() { tail -c 16777216 \"$f\" | LC_ALL=C tr -d '\\000'; }\n"
+                + " echo 'Desktop and application starts'\n"
+                + " recent | LC_ALL=C grep -E 'ikernel: (enter_image|posix_spawn) .*/(Finder|Dock|WindowServer"
+                + "|MenuBarAgent|WallpaperAgent|SystemUIServer|Wallpaper|WallpaperImageExtension|lsd"
+                + "|TextEdit|Calculator|Safari|System Settings|Terminal|Preview)( |$)' | tail -n 14 | cut -c1-240\n"
+                + " echo 'Guest faults and memory pressure'\n"
+                + " recent | LC_ALL=C grep -E 'ikernel: (jetsam:|out of memory|fatal:|guest .*signal [0-9]"
+                + "|host fault|os_fault_with_payload)|VK_ERROR_|device lost|GPU fault' | tail -n 10 | cut -c1-240\n"
+                + " echo 'First input events'\n"
+                + " recent | LC_ALL=C grep -E 'ikernel: (input: first touch|pen: first pointer)' | head -n 2 | cut -c1-160\n"
                 + "fi\necho '@@LOGS'",
             "@@LOGS");
     }

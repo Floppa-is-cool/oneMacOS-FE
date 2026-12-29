@@ -28,6 +28,7 @@ public final class Preflight extends Activity {
     private ProgressBar progress;
     private String device;
     private final StringBuilder history = new StringBuilder();
+    private int lastReport = -1;
 
     private int dp(int x) {
         return Math.round(x * getResources().getDisplayMetrics().density);
@@ -143,13 +144,16 @@ public final class Preflight extends Activity {
                 append(i.getName());
         }
         remove = button(body, "Remove FE runtime and guest", CARD, AMBER, () -> confirm(Step.REMOVE));
-        text(body, "Built on OneiOS, OneOS and iDroid   ·   FE 4", 13, DIM);
-        show("Experimental display fix. Desktop output still needs testing.");
+        text(body, "Built on OneiOS, OneOS and iDroid   ·   FE 5", 13, DIM);
+        show("Experimental direct touch and S Pen. App launches still need testing.");
     }
     private void append(String line) {
         history.append(line).append('\n');
-        if (history.length() > 64000)
+        if (history.length() > 64000) {
             history.delete(0, 16000);
+            if (lastReport >= 0)
+                lastReport = Math.max(0, lastReport - 16000);
+        }
         int start = history.length();
         for (int i = 0; i < 18 && start > 0; i++) start = history.lastIndexOf("\n", start - 2) + 1;
         log.setText(history.substring(start));
@@ -234,6 +238,14 @@ public final class Preflight extends Activity {
     private void start(Step action) {
         if (!eligible || !ACTIVE.compareAndSet(false, true))
             return;
+        // Repeated reads of one session replace the previous copy. Keep preflight evidence.
+        if (action == Step.LOGS) {
+            if (lastReport >= 0)
+                history.setLength(lastReport);
+            lastReport = history.length();
+        } else {
+            lastReport = -1;
+        }
         primary.setEnabled(false);
         logs.setEnabled(false);
         remove.setEnabled(false);
@@ -266,7 +278,7 @@ public final class Preflight extends Activity {
                     case CHECK:
                         s.check();
                         after = Step.BOOT;
-                        message = "Preflight passed. A successful boot is still unverified.";
+                        message = "Preflight passed. Check input and app windows before continued use.";
                         break;
                     case BOOT:
                         s.switchAfterConfirmation();
