@@ -1,16 +1,16 @@
-# OneMacOS-FE 3 | Tablet-only test and rollback
+# OneMacOS-FE 4 | Tablet-only test and rollback
 
-**This is an experimental first-device trial. No SM-X520 boot or return has been verified.** No PC or ADB is required. Stop at any refusal, GPU fault, unexpected heat, artifact or failed return. Have a backup. Keep the hardware buttons accessible. Save all open work before switching.
+**FE 4 has only been tested on the build host.** An earlier build displayed a scrambled desktop after a normal startup screen. No PC or ADB is required. Stop at any refusal, GPU fault, unexpected heat, artifact or failed return. Have a backup. Keep the hardware buttons accessible. Save all open work before switching.
 
 ## 1. Install
 
-Use only the Wi-Fi SM-X520 (gts10fewifi), stock One UI and Samsung GPU driver, existing temporary root with su, and a root manager providing BusyBox and resetprop at the upstream locations. The APK does not grant root. Leave other OneOS or OneiOS sessions closed. The app requires a fresh /data/local/tmp/oneios directory or a verified FE 2 or FE 3 stage it owns. It refuses to overwrite an older CLI or unrelated installation.
+Use only the Wi-Fi SM-X520 (gts10fewifi), stock One UI and Samsung GPU driver, existing temporary root with su, and a root manager providing BusyBox and resetprop at the upstream locations. The APK does not grant root. Leave other OneOS or OneiOS sessions closed. The app requires a fresh /data/local/tmp/oneios directory or a verified FE 2, FE 3 or FE 4 stage it owns. It refuses to overwrite an older CLI or unrelated installation.
 
-**Updating FE 2** — Return to Android and let any preparation finish. Install the new APK over FE 2, then tap **Set up and check GPU** again. The app verifies the old runtime and stages the new one without deleting the macOS root or scratch downloads. Do not select **Remove FE runtime and guest** to update.
+**Updating FE 2 or FE 3** — Return to Android and let any preparation finish. Install the new APK over the current app, then tap **Set up and check GPU** again. The app verifies the old runtime and stages the new one without deleting the macOS root or scratch downloads. Do not select **Remove FE runtime and guest** to update. If setup finds your prepared guest, skip downloading and run full preflight. Before another switch, tap **Read session logs** and save **Copy report** to keep display details from the previous session.
 
-Download OneMacOS-FE-3.apk from the GitHub prerelease. Verify its SHA-256 against SHA256SUMS with a trusted Android file hashing tool. Install the APK and open OneMacOS-FE. The ARM64 runtime is inside. No separate runtime import or image download is needed. Check both volume keys, the Side key, Wi-Fi, sound and touch in Android. Record the Android build. Connect USB input devices if available.
+Download OneMacOS-FE-4.apk from the GitHub prerelease. Verify its SHA-256 against SHA256SUMS with a trusted Android file hashing tool. Install the APK and open OneMacOS-FE. The ARM64 runtime is inside. No separate runtime import or image download is needed. Check both volume keys, the Side key, Wi-Fi, sound and touch in Android. Record the Android build. Connect USB input devices if available.
 
-## 2. First device test with Android active
+## 2. Graphics test with Android active
 
 Tap **Set up and check GPU** and grant temporary root for this app. Keep the app open. The signed assets are streamed to the pinned OneiOS helper. Each runtime file is checked before installation. If interrupted before staging finishes, reopen and repeat setup. Use **Copy report** to keep evidence. Redact personal data from logs before sharing.
 
@@ -37,7 +37,9 @@ Review the report, back up your work and verify the recovery keys again. Tap **S
 
 For a first trial, return as soon as the desktop appears. On a black screen, hang or corruption, initiate return immediately. **Hold Volume Up and Volume Down together for 3 seconds.** If the tablet remains frozen, hold the Samsung Side key and Volume Down together for at least 7 seconds until it restarts. Unsaved data may be lost. Upstream monitoring also handles process exit and missing readiness (default 600 s). Do not rely solely on the watchdog.
 
-After One UI recovers, restore temporary root if needed. Reopen the app and tap **Read session logs**. Inspect the tail of the switch, xnuhost and return logs. Look for desktop 2304x1440@249, turn 0 for landscape or 270 for portrait scanout, hardware Metal and first flip committed. The @249 value is estimated pixels per inch. Save **Copy report** privately. Collect anything missing from the root-owned session log only after recovery.
+After One UI recovers, restore temporary root if needed. Reopen the app and tap **Read session logs**. Inspect the tail of the switch, xnuhost and return logs. Look for desktop 2304x1440@249, turn 0 for landscape or 270 for portrait scanout, hardware Metal and first flip committed. The @249 value is estimated pixels per inch. At the end, look for **Guest display at startup**. Save **Copy report** privately.
+
+For FE 4, check for `framebuffers as wide as their pitch` and the first `imported buffer` line. For example, a linear AB24 frame with a 5888-byte stride should register a width of 1472 with `src 1440x2304` on a portrait panel. An unpadded frame needs no separate source width. These are examples. If the lines persist, return immediately and save these entries, including the modifier and first flip, before testing again. The app selects up to 12 matching lines from the first 4 MiB of the latest host log. Missing entries leave the diagnosis open.
 
 ## 5. Subsequent sessions only after a clean return
 

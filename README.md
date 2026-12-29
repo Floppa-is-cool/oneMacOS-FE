@@ -2,16 +2,16 @@
 
 **Experimental macOS 27.2.1 on the Galaxy Tab S10 FE Wi-Fi (SM-X520).** The APK handles setup, graphics checks, Apple downloads and a manually confirmed takeover on the tablet. No computer or ADB is needed. You must already have temporary root and a compatible root manager.
 
-[Download the FE 3 APK](https://github.com/Floppa-is-cool/oneMacOS-FE/raw/9322e1d40b29d2db7c94aa32a13f3d14662afc7d/OneMacOS-FE-3.apk) · [Release and checksums](https://github.com/Floppa-is-cool/oneMacOS-FE/releases/tag/v0.1.125-fe3) · [Test and recovery guide](fe/HARDWARE.md)
+[Download the FE 4 APK](https://github.com/Floppa-is-cool/oneMacOS-FE/raw/3e2304350b71283d9be9430c57c48e0e04daed29/OneMacOS-FE-4.apk) · [Release and checksums](https://github.com/Floppa-is-cool/oneMacOS-FE/releases/tag/v0.1.125-fe4) · [Test and recovery guide](fe/HARDWARE.md)
 
-**Host-tested only. No SM-X520 boot, hardware Metal output or return to Android has been verified.** A takeover stops One UI and could freeze the tablet. Back up your work before testing. Keep both volume buttons accessible.
+**FE 4 is host-tested only.** An earlier SM-X520 session showed a normal boot screen and a scrambled desktop. One UI recovered with SELinux enforcing. FE 4 corrects the row width used for padded linear buffers on Exynos. The tablet still needs to confirm the result. A takeover stops One UI and could freeze the tablet. Back up your work before testing. Keep both volume buttons accessible.
 
-**Updating from FE 2?** Install FE 3 over the existing app and tap **Set up and check GPU**. This updates the runtime in place. Keep your guest data and downloads by leaving the removal option alone.
+**Updating from FE 2 or FE 3?** Install FE 4 over the existing app and tap **Set up and check GPU**. This updates the runtime in place. Keep your guest data and downloads by leaving the removal option alone.
 
 ## On the tablet
 
 1. Install the signed APK and tap **Set up and check GPU**. Allow temporary root. The included ARM64 runtime installs locally and tests rendering while Android stays active.
-2. After a successful check, tap **Download and prepare macOS** over Wi-Fi. Allow at least 60 GB free on /data after setup. Extra space is recommended. The system files come from Apple. Keep the app open.
+2. If setup finds a prepared guest, skip to step 3. Otherwise, after a successful check, tap **Download and prepare macOS** over Wi-Fi. Allow at least 60 GB free on /data after setup. Extra space is recommended. The system files come from Apple. Keep the app open.
 3. Tap **Run full preflight**. Stop on any refusal or unexpected behavior.
 4. Only when ready to test, tap **Switch to macOS**, read the warning, check the acknowledgment and tap **Start takeover**. Nothing starts automatically.
 
