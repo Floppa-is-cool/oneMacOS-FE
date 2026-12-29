@@ -2,7 +2,7 @@
 
 **Experimental macOS 27.2.1 on the Galaxy Tab S10 FE Wi-Fi (SM-X520).** The APK handles setup, graphics checks, Apple downloads and a manually confirmed takeover on the tablet. No computer or ADB is needed. You must already have temporary root and a compatible root manager.
 
-[Download the FE 2 APK](https://github.com/Floppa-is-cool/oneMacOS-FE/releases/download/v0.1.125-fe2/OneMacOS-FE-2.apk) · [Release and checksums](https://github.com/Floppa-is-cool/oneMacOS-FE/releases/tag/v0.1.125-fe2) · [Test and recovery guide](fe/HARDWARE.md)
+[Download the FE 2 APK](https://github.com/Floppa-is-cool/oneMacOS-FE/raw/0442ef5d90d41e9fa0734166b0127f9c27e4b1c5/OneMacOS-FE-2.apk) · [Release and checksums](https://github.com/Floppa-is-cool/oneMacOS-FE/releases/tag/v0.1.125-fe2) · [Test and recovery guide](fe/HARDWARE.md)
 
 **Host-tested only. No SM-X520 boot, hardware Metal output or return to Android has been verified.** A takeover stops One UI and could freeze the tablet. Back up your work before testing. Keep both volume buttons accessible.
 
