@@ -2,180 +2,303 @@
 package dev.onemacos.fe;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.pm.FeatureInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
-import android.os.Build;
-import android.os.Bundle;
-import android.os.PowerManager;
-import android.view.Display;
-import android.view.InputDevice;
-import android.view.View;
-import android.view.WindowInsets;
-import android.widget.Button;
-import android.widget.LinearLayout;
-import android.widget.ScrollView;
-import android.widget.TextView;
+import android.os.*;
+import android.view.*;
+import android.widget.*;
 import com.fahadali.oneos.core.model.OneiosGpuSupport;
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
-import java.util.concurrent.FutureTask;
-import java.util.concurrent.TimeUnit;
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class Preflight extends Activity {
-    private static final int MINT = 0xff87e6cc, WHITE = 0xfff0f7fc, MUTED = 0xffa8c1d1, AMBER = 0xffffcd83;
-    private LinearLayout content;
-    private TextView status, log;
-    private Button run;
-    private int dp(int v) {
-        return Math.round(v * getResources().getDisplayMetrics().density);
+    private static final int BLUE = 0xff9ec4ff, INK = 0xff10131a, WHITE = 0xfff4f6fb, CARD = 0xff20242c,
+                             DIM = 0xffb5bdcc, AMBER = 0xffffce89;
+    private static final AtomicBoolean ACTIVE = new AtomicBoolean();
+    private enum Step { SETUP, PREPARE, CHECK, BOOT, LOGS, REMOVE }
+    private Step next = Step.SETUP;
+    private boolean eligible;
+    private TextView title, detail, note, log, space;
+    private Button primary, logs, remove;
+    private ProgressBar progress;
+    private String device;
+    private final StringBuilder history = new StringBuilder();
+
+    private int dp(int x) {
+        return Math.round(x * getResources().getDisplayMetrics().density);
     }
-    private TextView text(String value, int sp, int color) {
+    private GradientDrawable fill(int color) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(color);
+        bg.setCornerRadius(dp(24));
+        return bg;
+    }
+    private LinearLayout panel(LinearLayout parent) {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.VERTICAL);
+        l.setBackground(fill(CARD));
+        l.setPadding(dp(22), dp(17), dp(22), dp(19));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.setMargins(0, dp(14), 0, 0);
+        parent.addView(l, lp);
+        return l;
+    }
+    private TextView text(LinearLayout p, String label, int size, int color) {
         TextView t = new TextView(this);
-        t.setText(value);
-        t.setTextSize(sp);
+        t.setText(label);
         t.setTextColor(color);
-        t.setPadding(0, dp(6), 0, dp(6));
+        t.setTextSize(size);
         t.setLineSpacing(dp(2), 1);
-        content.addView(t);
+        t.setPadding(0, dp(4), 0, dp(4));
+        p.addView(t);
         return t;
     }
-    private Button button(String title, int bg, int fg) {
+    private Button button(LinearLayout p, String s, int bg, int fg, Runnable action) {
         Button b = new Button(this);
-        b.setText(title);
-        b.setAllCaps(false);
-        b.setTextColor(fg);
+        b.setText(s);
         b.setTextSize(16);
-        GradientDrawable g = new GradientDrawable();
-        g.setColor(bg);
-        g.setCornerRadius(dp(14));
-        b.setBackground(g);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(54));
-        lp.setMargins(0, dp(10), 0, dp(10));
-        content.addView(b, lp);
+        b.setAllCaps(false);
+        b.setBackground(fill(bg));
+        b.setTextColor(fg);
+        b.setOnClickListener(v -> action.run());
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.setMargins(0, dp(10), 0, 0);
+        p.addView(b, lp);
         return b;
     }
     @Override
     public void onCreate(Bundle state) {
         super.onCreate(state);
-        ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(0xff0c1a25);
-        content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        scroll.addView(content);
-        scroll.setOnApplyWindowInsetsListener((v, insets) -> {
-            android.graphics.Insets edges =
-                insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            int pad = Math.max(dp(24), (v.getWidth() - dp(720)) / 2);
-            v.setPadding(pad + edges.left, dp(18) + edges.top, pad + edges.right, dp(18) + edges.bottom);
-            return insets;
-        });
-        setContentView(scroll);
-        text("ONEMACOS-FE    /    EXPERIMENTAL     01", 13, MINT).setLetterSpacing(0.10f);
-        text("Graphics preflight", 32, WHITE).setTypeface(Typeface.DEFAULT_BOLD);
-        text("macOS 27.2.1   ·   iKernel   ·   Stock Vulkan", 16, MUTED);
-        String version = null;
+        String api = null;
         for (FeatureInfo f : getPackageManager().getSystemAvailableFeatures()) {
-            if (PackageManager.FEATURE_VULKAN_HARDWARE_VERSION.equals(f.name)) {
-                version = ((f.version >>> 22) & 1023) + "." + ((f.version >>> 12) & 1023) + "."
+            if (PackageManager.FEATURE_VULKAN_HARDWARE_VERSION.equals(f.name))
+                api = ((f.version >>> 22) & 1023) + "." + ((f.version >>> 12) & 1023) + "."
                     + (f.version & 4095);
-            }
         }
         OneiosGpuSupport.Facts facts =
-            new OneiosGpuSupport.Facts(Build.MODEL, Build.DEVICE, Build.SOC_MODEL, "", "", version);
-        boolean eligible =
-            OneiosGpuSupport.INSTANCE.evaluateFe(facts) == OneiosGpuSupport.Result.Unknown.INSTANCE;
-        text(Build.MODEL + "   /   " + Build.DEVICE + "   /   " + Build.SOC_MODEL, 19, WHITE);
-        StringBuilder info = new StringBuilder("Android Vulkan  " + (version == null ? "unknown" : version));
-        for (Display.Mode m : getDisplay().getSupportedModes()) {
-            info.append("\n")
-                .append(m.getPhysicalWidth())
-                .append(" × ")
-                .append(m.getPhysicalHeight())
-                .append("   ")
-                .append(m.getRefreshRate())
-                .append(" Hz");
-        }
+            new OneiosGpuSupport.Facts(Build.MODEL, Build.DEVICE, Build.SOC_MODEL, "", "", api);
+        eligible = OneiosGpuSupport.INSTANCE.evaluateFe(facts) == OneiosGpuSupport.Result.Unknown.INSTANCE;
+        device = Build.MODEL + "  ·  " + Build.DEVICE + "  ·  " + Build.SOC_MODEL + "  ·  Vulkan " + api;
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(INK);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(body);
+        scroll.setOnApplyWindowInsetsListener((v, i) -> {
+            android.graphics.Insets edges =
+                i.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            int pad = Math.max(dp(18), (v.getWidth() - dp(700)) / 2);
+            v.setPadding(pad + edges.left, dp(18) + edges.top, pad + edges.right, dp(28) + edges.bottom);
+            return i;
+        });
+        setContentView(scroll);
+        text(body, "OneMacOS-FE", 34, WHITE).setTypeface(Typeface.DEFAULT_BOLD);
+        text(body, "Experimental   •   " + device, 14, DIM);
+        LinearLayout guest = panel(body);
+        text(guest, "macOS 27.2.1", 26, WHITE).setTypeface(Typeface.DEFAULT_BOLD);
+        text(guest, "26B131   /   Native ARM64 iKernel   /   Samsung Vulkan", 15, BLUE);
+        space = text(guest, "", 14, DIM);
+        text(guest,
+            "The runtime is included. macOS downloads from Apple over Wi-Fi. Keep the app open and allow "
+            + "temporary root when asked.",
+            15, DIM);
+        LinearLayout setup = panel(body);
+        title = text(setup, "", 20, WHITE);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        detail = text(setup, "", 16, DIM);
+        progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progress.setIndeterminate(true);
+        setup.addView(progress, new LinearLayout.LayoutParams(-1, dp(10)));
+        primary = button(setup, "", BLUE, INK, this::advance);
+        note = text(setup, "", 14, AMBER);
+        LinearLayout recovery = panel(body);
+        text(recovery, "Return to One UI", 19, WHITE).setTypeface(Typeface.DEFAULT_BOLD);
+        text(recovery,
+            "Hold both volume keys for 3 seconds. If the tablet stays frozen, hold the Side key and Volume "
+            + "Down for at least 7 seconds to restart. Unsaved work may be lost.",
+            15, DIM);
+        LinearLayout tools = panel(body);
+        text(tools, "Device report", 19, WHITE).setTypeface(Typeface.DEFAULT_BOLD);
+        logs = button(tools, "Read session logs", 0xff313947, BLUE, () -> start(Step.LOGS));
+        button(tools, "Copy report", 0xff313947, BLUE, () -> {
+            getSystemService(ClipboardManager.class)
+                .setPrimaryClip(ClipData.newPlainText(
+                    "OneMacOS-FE", device + "\n" + space.getText() + "\n" + note.getText() + "\n" + history));
+            Toast.makeText(this, "Copied. Review private details before sharing.", Toast.LENGTH_LONG).show();
+        });
+        log = text(tools, "", 13, DIM);
+        log.setTypeface(Typeface.MONOSPACE);
+        log.setTextIsSelectable(true);
+        log.setMaxLines(20);
+        for (Display.Mode m : getDisplay().getSupportedModes())
+            append(m.getPhysicalWidth() + " × " + m.getPhysicalHeight() + "   " + m.getRefreshRate() + " Hz");
         for (int id : InputDevice.getDeviceIds()) {
             InputDevice i = InputDevice.getDevice(id);
             if (i != null && (i.isExternal() || i.supportsSource(InputDevice.SOURCE_TOUCHSCREEN)))
-                info.append("\n").append(i.getName());
+                append(i.getName());
         }
-        text(info.toString(), 15, MUTED);
-        status =
-            text(eligible ? "Hardware unverified" : "Blocked by device or Vulkan requirements", 20, AMBER);
-        text(eligible ? "Stage the matching runtime first. This check requests root, opens Reims and tests "
-                        + "an off-screen buffer. Android stays active."
-                      : "Requires SM-X520, gts10fewifi, Exynos 1580 and Android Vulkan 1.3 or later.",
-            16, WHITE);
-        run = button("Run hardware checks", eligible ? MINT : MUTED, 0xff072432);
-        run.setEnabled(eligible);
-        log = text("No device test has run.", 14, MUTED);
-        log.setTypeface(Typeface.MONOSPACE);
-        log.setTextIsSelectable(true);
-        run.setOnClickListener(v -> {
-            run.setEnabled(false);
-            status.setText("Checking the staged runtime…");
-            log.setText("");
-            new Thread(this::probe, "FE-preflight").start();
-        });
-        button("Copy local report", 0xff203949, WHITE)
-            .setOnClickListener(v
-                -> getSystemService(ClipboardManager.class)
-                       .setPrimaryClip(ClipData.newPlainText("FE",
-                           Build.MODEL + " " + Build.DEVICE + " " + Build.SOC_MODEL + "\n" + info + "\n"
-                               + status.getText() + "\n" + log.getText())));
-        text("No session controls   ·   No network permissions", 13, MUTED);
+        remove = button(body, "Remove FE runtime and guest", CARD, AMBER, () -> confirm(Step.REMOVE));
+        text(body, "Built on OneiOS, OneOS and iDroid   ·   FE 2", 13, DIM);
+        show("No SM-X520 boot has been verified.");
     }
-
-    private void probe() {
-        Process p = null;
-        try {
-            if (getSystemService(PowerManager.class).getCurrentThermalStatus()
-                >= PowerManager.THERMAL_STATUS_SEVERE)
-                throw new IllegalStateException("Let the tablet cool before testing.");
-            // Only a fixed command can be run. Pair both the verifier and the exact ordered stage list.
-            String command = "cd /data/local/tmp/oneios && [ \"$(stat -c %u:%a .)\" = 0:700 ] && "
-                + "[ ! -L /data/local/tmp/oneios ] && [ ! -L oneios_switch.sh ] && "
-                + "echo '" + Pins.SWITCH + "  oneios_switch.sh' | sha256sum -c - && "
-                + "echo '" + Pins.LIST + "  runtime.sha256' | sha256sum -c - && "
-                + "exec /system/bin/sh ./oneios_switch.sh --fe-preflight";
-            Process child = new ProcessBuilder("su", "-c", command).redirectErrorStream(true).start();
-            p = child;
-            child.getOutputStream().close();
-            FutureTask<String> lines = new FutureTask<>(() -> {
-                StringBuilder out = new StringBuilder();
-                try (BufferedReader r = new BufferedReader(new InputStreamReader(child.getInputStream()))) {
-                    for (String line; (line = r.readLine()) != null;) {
-                        if (out.length() + line.length() > 32768)
-                            throw new IllegalStateException("Probe output too long");
-                        out.append(line).append('\n');
-                    }
+    private void append(String line) {
+        history.append(line).append('\n');
+        if (history.length() > 64000)
+            history.delete(0, 16000);
+        int start = history.length();
+        for (int i = 0; i < 18 && start > 0; i++) start = history.lastIndexOf("\n", start - 2) + 1;
+        log.setText(history.substring(start));
+    }
+    private void show(String status) {
+        space.setText(String.format(Locale.ROOT, "%.1f GiB available on /data",
+            new StatFs(Environment.getDataDirectory().getPath()).getAvailableBytes() / 1073741824.0));
+        progress.setVisibility(View.GONE);
+        primary.setEnabled(eligible);
+        logs.setEnabled(eligible);
+        remove.setEnabled(eligible);
+        note.setText(status);
+        if (!eligible) {
+            title.setText("Unavailable on this device");
+            detail.setText("Requires SM-X520, gts10fewifi, Exynos 1580 and Vulkan 1.3 or later.");
+            primary.setText("Device check failed");
+            primary.setAlpha(.45f);
+            return;
+        }
+        switch (next) {
+            case SETUP:
+                title.setText("1   Set up and check graphics");
+                detail.setText("Verify the included runtime, open hardware Metal and check pixels, "
+                               + "synchronization and display modes while One UI stays active.");
+                primary.setText("Set up and check GPU");
+                break;
+            case PREPARE:
+                title.setText("2   Prepare macOS");
+                detail.setText("Use a stable Wi-Fi connection and keep 65,000,000 KiB free plus headroom. "
+                               + "The download is about 13.7 GB. You can retry if interrupted.");
+                primary.setText("Download and prepare macOS");
+                break;
+            case CHECK:
+                title.setText("3   Check readiness");
+                detail.setText("Check the installed guest, hardware graphics, volume keys, battery and "
+                               + "recovery tools. Android stays active.");
+                primary.setText("Run full preflight");
+                break;
+            case BOOT:
+                title.setText("4   Experimental takeover");
+                detail.setText("Review the report first. Save your work and check both volume buttons. The "
+                               + "first test should be a brief boot followed by a return to Android.");
+                primary.setText("Switch to macOS");
+                break;
+            default:
+                throw new IllegalStateException();
+        }
+    }
+    private void advance() {
+        if (next == Step.BOOT)
+            confirm(next);
+        else
+            start(next);
+    }
+    private void confirm(Step action) {
+        boolean boot = action == Step.BOOT;
+        CheckBox ack = new CheckBox(this);
+        ack.setText(boot ? "I saved my work and verified both volume keys."
+                         : "I have backed up any guest data I need.");
+        ack.setPadding(dp(8), dp(12), dp(14), dp(12));
+        AlertDialog d =
+            new AlertDialog.Builder(this)
+                .setTitle(boot ? "Stop One UI and switch?" : "Delete this FE installation?")
+                .setMessage(boot ? "This untested takeover stops Android services. A black screen or restart "
+                                   + "is possible. Hold both volume keys together for 3 seconds to return. "
+                                   + "If frozen, hold Side and Volume Down for at least 7 seconds."
+                                 : "This permanently deletes the FE runtime, macOS installation, guest data, "
+                                   + "downloads and logs. Only continue after returning to One UI.")
+                .setView(ack)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton(boot ? "Start takeover" : "Delete FE data",
+                    (dlg, i) -> {
+                        if (ack.isChecked() && (!boot || next == Step.BOOT))
+                            start(action);
+                    })
+                .create();
+        d.show();
+        d.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+        ack.setOnCheckedChangeListener(
+            (v, checked) -> d.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(checked));
+    }
+    private void start(Step action) {
+        if (!eligible || !ACTIVE.compareAndSet(false, true))
+            return;
+        primary.setEnabled(false);
+        logs.setEnabled(false);
+        remove.setEnabled(false);
+        progress.setVisibility(View.VISIBLE);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        note.setText("Waiting for temporary root…");
+        Step current = next;
+        new Thread(() -> {
+            Step after = current;
+            String message;
+            try (Stage s = new Stage(getApplicationInfo().sourceDir, line -> runOnUiThread(() -> {
+                append(line);
+                note.setText(line.replace("@@STEP ", "").replace("@@OK receive runtime ", "Installing "));
+            }))) {
+                if (action != Step.LOGS && action != Step.REMOVE
+                    && getSystemService(PowerManager.class).getCurrentThermalStatus()
+                        >= PowerManager.THERMAL_STATUS_SEVERE)
+                    throw new IllegalStateException("Let the tablet cool before testing.");
+                switch (action) {
+                    case SETUP:
+                        s.install();
+                        after = s.probe() ? Step.CHECK : Step.PREPARE;
+                        message = "Off-screen checks passed. Live display remains unverified.";
+                        break;
+                    case PREPARE:
+                        s.prepare();
+                        after = Step.CHECK;
+                        message = "macOS root prepared.";
+                        break;
+                    case CHECK:
+                        s.check();
+                        after = Step.BOOT;
+                        message = "Preflight passed. A successful boot is still unverified.";
+                        break;
+                    case BOOT:
+                        s.switchAfterConfirmation();
+                        after = Step.SETUP;
+                        message = "Switch requested. If Android stays active, read the session logs.";
+                        break;
+                    case LOGS:
+                        s.logs();
+                        message = "Review the session report below.";
+                        break;
+                    case REMOVE:
+                        s.removeAfterConfirmation();
+                        after = Step.SETUP;
+                        message = "FE runtime and guest removed.";
+                        break;
+                    default:
+                        throw new IllegalStateException();
                 }
-                return out.toString();
+            } catch (Exception ex) {
+                if (action == Step.BOOT)
+                    after = Step.CHECK;
+                message = ex.toString();
+            }
+            Step result = after;
+            String status = message;
+            runOnUiThread(() -> {
+                ACTIVE.set(false);
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                next = result;
+                append(status);
+                show(status);
             });
-            new Thread(lines, "FE-output").start();
-            if (!child.waitFor(100, TimeUnit.SECONDS))
-                throw new IllegalStateException("Probe timed out");
-            String output = lines.get(3, TimeUnit.SECONDS);
-            boolean ok = child.exitValue() == 0 && output.endsWith("FE PREFLIGHT OK\n");
-            finishProbe(ok, output.isEmpty() ? "Check root access and the staged runtime." : output);
-        } catch (Exception e) {
-            finishProbe(false, e.toString());
-        } finally {
-            if (p != null && p.isAlive())
-                p.destroyForcibly();
-        }
-    }
-    private void finishProbe(boolean ok, String result) {
-        runOnUiThread(() -> {
-            status.setText(ok ? "Off-screen checks passed" : "Preflight incomplete");
-            status.setTextColor(ok ? MINT : AMBER);
-            log.setText(result + "\nLive display and guest behavior remain unverified.");
-            run.setEnabled(true);
-        });
+        }, "FE-" + action.name()).start();
     }
 }
