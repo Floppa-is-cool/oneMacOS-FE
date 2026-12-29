@@ -703,7 +703,9 @@ pub fn main(config: &Config) -> i32 {
     let row_env = config.host.as_ref().map_or(&[][..], |h| h.0.env);
     let pitch_override = std::env::var("ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH").ok();
     let exynos_drm = display::is_exynos_drm();
-    let pitch_width = fb_width_from_pitch_enabled(is_macos, row_env, pitch_override.as_deref(), exynos_drm);
+    let profile = config.host.as_ref().map_or("", |h| h.0.name);
+    let pitch_width =
+        fb_width_from_pitch_enabled(is_macos.then_some(profile), row_env, pitch_override.as_deref(), exynos_drm);
     super::scanout_link::set_fb_width_from_pitch(pitch_width);
     if pitch_width {
         let reason = if exynos_drm { "exynos-drm" } else { "ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1" };
@@ -1391,9 +1393,16 @@ fn run_children(
 /// `width * 4` bytes per row, shearing e.g. `1080x2340` stride `4352` (`1088 * 4`) into ~17 diagonal bands (#584).
 /// Enabled automatically whenever `display::is_exynos_drm()` is true or the host row / environment sets
 /// `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1`; explicit `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=0` disables it as a rollback.
-fn fb_width_from_pitch_enabled(is_macos: bool, row_env: &[&str], env_override: Option<&str>, exynos_drm: bool) -> bool {
-    if is_macos {
-        return false;
+fn fb_width_from_pitch_enabled(
+    macos_profile: Option<&str>,
+    row_env: &[&str],
+    env_override: Option<&str>,
+    exynos_drm: bool,
+) -> bool {
+    // The macOS splash uses a dumb buffer. Only after the first guest flip does the DPU
+    // see gralloc row padding, e.g. a 1440-pixel scanout with a 1472-pixel row.
+    if let Some(profile) = macos_profile {
+        return profile == "galaxy-tab-s10-fe-wifi" && exynos_drm && env_override != Some("0");
     }
     match env_override {
         Some("0") => false,
@@ -1719,6 +1728,15 @@ mod tests {
         let (panel, turn) = guest_panel(fold, PanelRotate::R270);
         let argv = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, turn, None, true, None, false).join(" ");
         assert!(argv.contains("--mode 1812x2176 --scanout-turn 270 "), "{argv}");
+    }
+
+    #[test]
+    fn x520_mac_requires_exynos_for_pitch_correction() {
+        let fe = Some("galaxy-tab-s10-fe-wifi");
+        assert!(fb_width_from_pitch_enabled(fe, &[], None, true));
+        assert!(!fb_width_from_pitch_enabled(fe, &[], Some("0"), true));
+        assert!(!fb_width_from_pitch_enabled(fe, &[], Some("1"), false));
+        assert!(!fb_width_from_pitch_enabled(Some(""), &[], None, true));
     }
 
     #[test]
@@ -2204,22 +2222,27 @@ mod tests {
     fn exynos_drm_enables_fb_width_from_pitch_for_automatic_and_named_hosts() {
         // Automatic Exynos profile (e.g. Galaxy A57 SM-A576B / a57x on exynos-drmdpu, issue #584): no host row env,
         // enabled automatically from the opened Exynos KMS driver.
-        assert!(fb_width_from_pitch_enabled(false, &[], None, true));
+        assert!(fb_width_from_pitch_enabled(None, &[], None, true));
 
         // Named Exynos rows with or without the legacy env flag both enable it.
-        assert!(fb_width_from_pitch_enabled(false, &["ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"], None, false));
-        assert!(fb_width_from_pitch_enabled(false, &["ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"], None, true));
+        assert!(fb_width_from_pitch_enabled(None, &["ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"], None, false));
+        assert!(fb_width_from_pitch_enabled(None, &["ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"], None, true));
 
         // Explicit rollback env var disables it even on Exynos DPU.
-        assert!(!fb_width_from_pitch_enabled(false, &["ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"], Some("0"), true));
+        assert!(!fb_width_from_pitch_enabled(None, &["ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"], Some("0"), true));
 
         // Explicit opt-in env var enables it on non-Exynos hosts.
-        assert!(fb_width_from_pitch_enabled(false, &[], Some("1"), false));
+        assert!(fb_width_from_pitch_enabled(None, &[], Some("1"), false));
 
         // Qualcomm msm_drm (e.g. Galaxy S24 Ultra) and other non-Exynos hosts stay untouched.
-        assert!(!fb_width_from_pitch_enabled(false, &[], None, false));
+        assert!(!fb_width_from_pitch_enabled(None, &[], None, false));
 
-        // macOS guest path stays unchanged.
-        assert!(!fb_width_from_pitch_enabled(true, &["ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"], Some("1"), true));
+        // Keep other macOS profiles unchanged, even if an old environment flag is present.
+        assert!(!fb_width_from_pitch_enabled(
+            Some("galaxy-s24-exynos"),
+            &["ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"],
+            Some("1"),
+            true
+        ));
     }
 }

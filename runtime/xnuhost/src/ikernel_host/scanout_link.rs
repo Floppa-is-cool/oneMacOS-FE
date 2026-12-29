@@ -2095,7 +2095,22 @@ mod tests {
 
     #[test]
     fn exynos_pitch_width_imports_padded_fb_and_flips_visible_src_width() {
-        let (mut b, state) = FakeBackend::new(120_000);
+        assert_pitch_scanout(1080, 2340, 4352, 1088, 120);
+    }
+
+    #[test]
+    fn x520_mac_scanout_crops_padded_rows_without_scaling() {
+        // Portrait DSI after a landscape-to-portrait GPU turn. Never assume a fixed alignment.
+        assert_pitch_scanout(1440, 2304, 5888, 1472, 90);
+        assert_pitch_scanout(1440, 2304, 6144, 1536, 90);
+        assert_pitch_scanout(1440, 2304, 5760, 1440, 90);
+        // Landscape DSI, both tightly packed and with padding.
+        assert_pitch_scanout(2304, 1440, 9216, 2304, 90);
+        assert_pitch_scanout(2304, 1440, 9472, 2368, 90);
+    }
+
+    fn assert_pitch_scanout(width: u32, height: u32, stride: u32, fb_width: u32, hz: u32) {
+        let (mut b, state) = FakeBackend::new(hz * 1000);
         // SAFETY: creating a connected local SOCK_SEQPACKET socketpair and wrapping the valid fds.
         let (host, peer) = unsafe {
             let mut sv = [-1; 2];
@@ -2106,25 +2121,18 @@ mod tests {
         c.fb_width_from_pitch = true;
         let mut ready = ReadySignal::new(Box::new(|| {}));
         let ab24 = u32::from_le_bytes(*b"AB24");
-        let hello = Packet {
-            magic: MAGIC_HELLO,
-            version: PROTOCOL_VERSION,
-            width: 1080,
-            height: 2340,
-            fourcc: ab24,
-            ..Default::default()
-        };
+        let hello =
+            Packet { magic: MAGIC_HELLO, version: PROTOCOL_VERSION, width, height, fourcc: ab24, ..Default::default() };
         c.handle_packet(hello, None, &mut *b, true, &mut ready).unwrap();
         let _ = recv_blocking(peer.as_raw_fd());
 
-        // Galaxy A57 / S24 Exynos linear gralloc buffer: 1080x2340 with 4352-byte stride (1088 * 4).
         let buf = Packet {
             magic: MAGIC_BUFFER,
             version: PROTOCOL_VERSION,
             buffer: 1,
-            width: 1080,
-            height: 2340,
-            stride: 4352,
+            width,
+            height,
+            stride,
             fourcc: ab24,
             modifier: 0,
             ..Default::default()
@@ -2135,10 +2143,9 @@ mod tests {
         c.handle_packet(frame, None, &mut *b, true, &mut ready).unwrap();
 
         let s = state.0.lock().unwrap();
-        // ADDFB2 receives the pitch-padded width (1088) so Exynos DPU reads 4352 bytes/row without shearing.
-        assert_eq!(s.imported, [(100, 1088, 2340, 4352, 0)]);
-        // Atomic flip keeps SRC_W at the visible 1080 frame width (not 1088) so non-scaling DPP does not ENOTSUPP.
-        assert_eq!(s.flipped_dims, [(100, 1080, 2340)]);
+        assert_eq!(s.imported, [(100, fb_width, height, stride, 0)]);
+        // The atomic source rectangle crops padding instead of scaling it onto the panel.
+        assert_eq!(s.flipped_dims, [(100, width, height)]);
     }
 
     #[test]
