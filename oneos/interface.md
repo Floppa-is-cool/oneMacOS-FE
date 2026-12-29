@@ -959,4 +959,4 @@ does not need a delay. Concurrent operations still fail with a busy message.
 
 ### Experimental SM-X520 controller
 
-[OneMacOS-FE](../fe/README.md) retains ABI 1. Its stage requires a fresh root-owned directory, the supplied config and a matching APK. The switch accepts `--fe-preflight` before guest preparation and requires `--fe-session` for a manual session. The controller exposes only preflight.
+[OneMacOS-FE](../fe/README.md) retains ABI 1. Its stage requires a fresh root-owned directory, the supplied config and a matching APK. The switch accepts `--fe-preflight` before guest preparation and requires `--fe-session` for a manual session. The APK uses the upstream helper for setup, preparation and switching. Its FE patch adds the manual session argument only to the detached launch after explicit confirmation.

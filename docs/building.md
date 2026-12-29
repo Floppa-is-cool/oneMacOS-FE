@@ -3654,4 +3654,4 @@ The existing Radeon add-on build enables the Mesa shader cache. Its build ID is 
 
 ## Experimental SM-X520 build
 
-Follow the [FE build instructions](../fe/BUILD.md) for the native subset and paired preflight APK. Its releases exclude firmware.
+Follow the [FE build instructions](../fe/BUILD.md) for the native subset and all-in-one APK. Its releases exclude firmware.

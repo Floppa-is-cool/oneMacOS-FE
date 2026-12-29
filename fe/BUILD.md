@@ -1,6 +1,6 @@
-# Building 0.1.125-fe1
+# Building the FE 2 app with the paired 0.1.125-fe1 runtime
 
-Use the supplied source archive. It contains the OneiOS tree, the pinned OneOS app and iDroid trees and the FE patch. Optional iOS authentication and installer submodules are unused. The runtime manifest records the FE code commit bb671c45a24ea3a4e7cfad9d920074e19176747f. Later documentation changes do not affect binaries. See REPORT.md for provenance. For a changed tree, record your own commit and dirty status when generating the manifest.
+Use the full OneMacOS-FE-source.tar.zst release asset, or clone the tagged repository and run `git submodule update --init app external/ikernel-oneios`. GitHub's automatic archives omit submodules. It contains the OneiOS tree, the pinned OneOS app and iDroid trees and both FE patches. Optional iOS authentication and installer submodules are unused. The runtime manifest records the FE code commit bb671c45a24ea3a4e7cfad9d920074e19176747f. The public snapshot has new commit IDs. FE 2 retains the fe1 ARM64 bytes and adds an on-device installer and launcher. See REPORT.md for provenance. For a changed tree, record your own commit and dirty status when generating the manifest.
 
 Run the Bash blocks in one non-root Linux x86-64 shell, starting in the extracted OneMacOS-FE directory. Use a new build directory outside the sources. The build reuses the official pinned prebuilt guest and GPU libraries. Rebuilding those components from scratch is a separate upstream workflow in docs/building.md and docs/port-handoff/gpu-patches.md. No Apple restore image is used to compile these artifacts.
 
@@ -62,9 +62,9 @@ sh runtime/package/elf-check.sh --api 33 "$R"
 
 A warning about the missing virglrenderer/drm2kgsl hosted XNU renderer is expected with this source subset. The native iKernel path uses the separate ikernel-gpuhost and libreims_vgpu.so. Keep the two Rust subprojects' own linker settings.
 
-## Stage kit and APK pairing
+## Embedded runtime, root helper and APK pairing
 
-The APK embeds the SHA-256 of the precise ordered stage list and switch. Rebuild both pins after any runtime change. Keep the tool kit alongside its matching runtime. Use a fresh signing key for private testing and keep it outside the output. The example uses interactive password prompts.
+The APK embeds the SHA-256 of the precise ordered stage list and switch. Rebuild both pins after any runtime change. The workstation kit is optional developer tooling. Skip staging over ADB when using the app. Its separate stage lacks the app's ownership marker. Use a fresh signing key for private testing and keep it outside the output. The example uses interactive password prompts.
 
 ```bash
 cp fe/stage.sh app/app-android/app/src/full/assets/root/oneios_root.sh app/switcher/assets/{boot_status.sh,OneOSBootStatus.dex,oneos_boot_icon.png} app/{CREDITS.md,LICENSE,NOTICE} "$K/"
@@ -86,17 +86,29 @@ d8 --min-api 33 --lib "$J" --output "$A/model.zip" "$B/model.jar" "$stdlib"
 cp app/{NOTICE,CREDITS.md,LICENSE} "$A/assets/licenses/"
 cp "$KOTLIN_HOME/license/NOTICE.txt" "$A/assets/licenses/kotlin-NOTICE.txt"
 cp LICENSE "$A/assets/licenses/FE-LICENSE"
+(cd app && patch -p1 < ../fe/0002-fe-manual-switch.patch)
+mkdir -p "$A/assets/fe"
+cp -a "$R" "$A/assets/fe/runtime"
+cp "$K"/{runtime.sha256,boot_status.sh,OneOSBootStatus.dex,oneos_boot_icon.png} "$A/assets/fe/"
+cp app/app-android/app/src/full/assets/root/oneios_root.sh "$A/assets/fe/"
+(
+  cd "$A/assets/fe"
+  sha256sum oneios_root.sh boot_status.sh OneOSBootStatus.dex oneos_boot_icon.png > setup.sha256
+  jq -r '.files[] | select(.mode=="0755") | .path' runtime/runtime.json > executable
+)
 aapt2 compile --dir fe/android/res -o "$A/res.zip"
-aapt2 link -I "$J" --manifest fe/android/AndroidManifest.xml -A "$A/assets" -o "$A/base.apk" "$A/res.zip"
-javac -proc:none --release 17 -cp "$J:$B/model.jar:$stdlib" -d "$A/classes" fe/android/Preflight.java "$A/Pins.java"
+aapt2 link -I "$J" --manifest fe/android/AndroidManifest.xml -o "$A/base.apk" "$A/res.zip"
+javac -proc:none --release 17 -cp "$J:$B/model.jar:$stdlib" -d "$A/classes" fe/android/*.java "$A/Pins.java"
 keytool -genkeypair -alias androiddebugkey -keystore "$B/fe.keystore" -keyalg RSA -keysize 3072 -dname 'CN=OneMacOS-FE Local Test' -validity 3650
-out=$O/OneMacOS-FE-preflight.apk
+out=$O/OneMacOS-FE-2.apk
 (
   cd "$A"
   jar cf ui.jar -C classes .
   d8 --min-api 33 --lib "$J" --output dex ui.jar model.zip
   cp base.apk unaligned.apk
   zip -qj unaligned.apk dex/*.dex
+  zip -q -0 -r unaligned.apk assets/licenses
+  zip -q -6 -r unaligned.apk assets/fe
   zipalign -f -p 4 unaligned.apk aligned.apk
   apksigner sign --ks "$B/fe.keystore" --v4-signing-enabled false --out "$out" aligned.apk
 )

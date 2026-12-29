@@ -29,4 +29,4 @@ done
 "$kit/oneios-tool" phone stage runtime "$rt"
 digest=$(sha256sum "$kit/runtime.sha256" | cut -d' ' -f1)
 root "set -e; cd $stage; echo \"$digest  runtime.sha256\" | sha256sum -c -; cp runtime/lib/x520.conf config/xnuhost.conf; chmod 600 config/xnuhost.conf; cmp runtime/scripts/oneios_switch.sh oneios_switch.sh; cmp runtime/scripts/oneios_return.sh oneios_return.sh" </dev/null
-echo 'Staged. Run the preflight APK while Android is active.'
+echo 'Staged. Developer stage only. Use --fe-preflight while Android is active. The all-in-one APK needs a fresh stage.'
