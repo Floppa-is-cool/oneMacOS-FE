@@ -1198,7 +1198,7 @@ fn run_children(
     // with the full floor. Only Mali/other non-Adreno non-amdgpu GPUs (e.g. Pixel 6 Pro's Mali-G78) fall back
     // to M2V_SMALL_FLOOR=1 and `--gpu-not backboardd`.
     let gpu_probe = onebridges::hw::treble::probe_gpu("", &Default::default());
-    let gpu_full_floor = gpu_runs_window_server(&gpu_probe.accel, profile);
+    let mut gpu_full_floor = gpu_runs_window_server(&gpu_probe.accel, profile);
     let standalone = !config.session.is_empty() && Path::new("/system/etc/init/oneios-treble.rc").is_file();
     if gpu_engine == GpuEngine::Reims {
         if let Some(path) = s.gpu_host() {
@@ -1259,6 +1259,10 @@ fn run_children(
                     if !gpu_ready(gpu.pid, &mut log, config.require_metal) {
                         supervisor::kill_all();
                         return EXIT_SETUP;
+                    }
+                    if guest_os == GuestOs::MacOs && profile == "galaxy-tab-s10-fe-wifi" {
+                        // An explicit reduced floor in the child environment wins over discovery.
+                        gpu_full_floor &= !gpu_env.iter().any(|e| e.starts_with("M2V_SMALL_FLOOR="));
                     }
                     on_event(Event::GpuHost);
                     bridge.panel.set_scanout_active(super::scanout_link::drm_listening());

@@ -206,6 +206,7 @@ final class Stage implements AutoCloseable {
                     + "fi\ndone\n")
                 + "f=session/xnuhost.log\nif [ -f \"$f\" ] && [ ! -L \"$f\" ]; then\n"
                 + " echo 'Guest display at startup'\n"
+                + " head -c 4194304 \"$f\" | LC_ALL=C tr -d '\\000' | LC_ALL=C grep -oE 'RB_DISABLE_GPU=[01]' | head -n 1\n"
                 + " head -c 4194304 \"$f\" | LC_ALL=C tr -d '\\000' | LC_ALL=C grep -E "
                 + "'ikernel: (guest OS macOS, desktop|scanout: (.*framebuffers as wide as their pitch"
                 + "|imported buffer|cannot import buffer|first flip committed))' | head -n 5 | cut -c1-320\n"

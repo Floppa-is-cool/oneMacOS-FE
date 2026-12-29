@@ -904,9 +904,18 @@ pub fn argv_for_guest_display_with_engine_and_balanced(
                 a.push("--touch-rotate".into());
                 a.push(touch_rotate.to_string());
             }
+            // Match pinned iDroid Gpu.supportsRenderBoxGpu only on the FE stock Reims
+            // path. The live GPU host must already have passed the full hardware gate.
+            let fe = profile == "galaxy-tab-s10-fe-wifi";
+            let renderbox = fe
+                && full_gpu
+                && gpu_engine == GpuEngine::Reims
+                && s.gpu_host().is_some()
+                && s.gpu_driver().is_none()
+                && !s.gpu_adapt;
             for &kv in MACOS_GUEST_ENV {
-                a.push("--guest-env".into());
-                a.push(kv.into());
+                a.push(if fe { "--system-env" } else { "--guest-env" }.into());
+                a.push(if renderbox && kv == "RB_DISABLE_GPU=1" { "RB_DISABLE_GPU=0" } else { kv }.into());
             }
         }
     }
@@ -1441,6 +1450,40 @@ mod tests {
         assert_eq!(detect_guest_os(&mac_ident, GuestOsSetting::Auto), GuestOs::MacOs);
         assert_eq!(detect_guest_os(&base.join("missing"), GuestOsSetting::Auto), GuestOs::Ios);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn x520_mac_renderbox_only_on_full_stock_reims() {
+        let mut s = Settings::default();
+        s.set("ikernel-gpu-driver", "off").unwrap();
+        s.resolve("/rt", "/data/image", "/data", &|p| p == "/rt/bin/ikernel-gpuhost");
+        let check = |s: &Settings, engine, full, enabled| {
+            let a = argv_for_guest_display_with_engine(
+                s,
+                Panel { width: 2304, height: 1440, hz: 90 },
+                249,
+                GuestOs::MacOs,
+                270,
+                "galaxy-tab-s10-fe-wifi",
+                2,
+                engine,
+                full,
+            );
+            let args = a.join(" ");
+            assert_eq!(args.matches("RB_DISABLE_GPU=").count(), 1);
+            assert!(
+                args.contains(if enabled { "--system-env RB_DISABLE_GPU=0" } else { "--system-env RB_DISABLE_GPU=1" }),
+                "{args}"
+            );
+        };
+        check(&s, GpuEngine::Reims, true, true);
+        check(&s, GpuEngine::Reims, false, false);
+        check(&s, GpuEngine::NativeMetal, true, false);
+        s.gpu_adapt = true;
+        check(&s, GpuEngine::Reims, true, false);
+        s.gpu_adapt = false;
+        s.gpu_driver = "/test/alternate".into();
+        check(&s, GpuEngine::Reims, true, false);
     }
 
     #[test]
