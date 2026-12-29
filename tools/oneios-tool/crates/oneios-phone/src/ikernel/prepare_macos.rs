@@ -25,7 +25,9 @@ pub const MAC_IPSW_MEMBERS: [&str; 4] = [
     "141-12228-174.dmg.aea",
 ];
 /// Minimum free space on `/data` before a fresh macOS install (GB).
-pub const MAC_MIN_FREE_GB: u64 = 65;
+pub const MAC_MIN_FREE_GB: u64 = 60;
+// Android Settings reports decimal GB. The available column from df -k is in KiB.
+const MAC_MIN_FREE_KIB: u64 = (MAC_MIN_FREE_GB * 1_000_000_000).div_ceil(1024);
 
 const PROTECTED_PREFIXES: [&str; 5] = [
     "/data/local/tmp/oneios/ikernel-root",
@@ -220,8 +222,8 @@ pub fn prepare_macos_script_for_stage(
     s += "if [ \"$NEED_INSTALL\" = 1 ]; then\n";
     s += &format!(
         "  free=$(df -k /data | tail -n 1 | awk '{{print $4}}')\n\
-         [ -n \"$free\" ] && [ \"$free\" -ge {} ] || {{ echo \"@@REFUSED /data has $free KB free, less than {MAC_MIN_FREE_GB} GB needed for macOS {MAC_BUILD}\"; exit 3; }}\n",
-        MAC_MIN_FREE_GB * 1_000_000
+         [ -n \"$free\" ] && [ \"$free\" -ge {} ] || {{ echo \"@@REFUSED /data has $free KiB free, less than {MAC_MIN_FREE_GB} GB needed for macOS {MAC_BUILD}\"; exit 3; }}\n",
+        MAC_MIN_FREE_KIB
     );
     if force {
         s += "  rm -rf \"$ROOT\"\n";
@@ -499,6 +501,29 @@ mod tests {
         assert!(parse_mac_ipsw(Some("http://insecure.example/mac.ipsw")).is_err());
         assert!(parse_mac_ipsw(Some("https://example.com/a b.ipsw")).is_err());
         assert!(parse_mac_ipsw(Some("/data/../etc/passwd")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_free_space_uses_decimal_gb_and_refuses_missing_or_insufficient_space() {
+        let script = prepare_macos_script(
+            &MacIpsw::Url(MAC_IPSW_URL.into()),
+            DEFAULT_MAC_ROOT,
+            DEFAULT_MAC_SCRATCH,
+            None,
+            &[],
+            false,
+        );
+        let gate = script.lines().find(|line| line.contains("less than 60 GB needed")).unwrap();
+        for (kib, ok) in [("58593749", false), ("58593750", true), ("58593751", true), ("", false), ("unknown", false)]
+        {
+            let out = std::process::Command::new("sh").env("free", kib).args(["-eu", "-c", gate]).output().unwrap();
+            assert_eq!(out.status.success(), ok, "available KiB {kib}");
+            if !ok {
+                assert_eq!(out.status.code(), Some(3));
+                assert!(String::from_utf8_lossy(&out.stdout).contains("@@REFUSED"));
+            }
+        }
     }
 
     #[test]
