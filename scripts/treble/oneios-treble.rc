@@ -1,0 +1,139 @@
+# OneiOS Standalone Project Treble init definition (/system/etc/init/oneios-treble.rc).
+# Installed into a stripped Treble GSI system image by `oneios-tool build gsi` / `oneios-tool phone gsi`.
+# Keeps adbd available for root debugging on both FBE-encrypted and unencrypted devices, prevents
+# HIDL and AIDL vendor HWC composers from holding the DRM master, raises oom_score_adjust to 0,
+# and launches /system/bin/oneios-treble-init (iKernel runtime + Project Treble drivers).
+
+on post-fs-data
+    mkdir /data/local/tmp/oneios 0755 root root
+    mkdir /data/local/tmp/oneios/logs 0755 root root
+    mkdir /data/local/tmp/oneios/session 0755 root root
+    mkdir /data/local/tmp/oneios/config 0755 root root
+    mkdir /data/local/tmp/oneios/data 0755 root root
+    mkdir /data/local/tmp/oneios/data/ikernel-scratch 0755 root root
+    mkdir /data/local/tmp/oneios/ikernel-root 0755 root root
+    mkdir /data/local/tmp/oneios/disks 0755 root root
+
+on boot
+    setprop ro.oneios.treble.standalone 1
+    setprop ro.oneios.treble.engine ikernel
+    setprop ro.oneios.treble.ios_build 24C69
+    setprop persist.sys.usb.config adb
+    setprop service.adb.root 1
+    stop vendor.hwcomposer-2-4
+    stop vendor.hwcomposer-3
+    stop vendor.qti.hardware.display.composer
+    stop vendor.qti.hardware.display.composer-service
+    setprop ro.oneios.treble.boot_ready 1
+
+# Unified startup action triggered once /data is mounted on unencrypted, FDE, and modern FBE
+# Android 10-17 Treble devices (where `on nonencrypted` never fires).
+on oneios_treble_start
+    stop vendor.hwcomposer-2-4
+    stop vendor.hwcomposer-2-3
+    stop vendor.hwcomposer-2-2
+    stop vendor.hwcomposer-2-1
+    stop vendor.hwcomposer-3
+    stop vendor.graphics.composer-3
+    stop vendor.qti.hardware.display.composer
+    stop vendor.qti.hardware.display.composer-service
+    stop vendor.samsung.hardware.graphics.composer
+    stop vendor.usbgadget-hal
+    start adb_root
+    setprop persist.sys.usb.config adb
+    setprop service.adb.root 1
+    setprop sys.usb.configfs 1
+    setprop sys.usb.config none
+    setprop sys.usb.config adb
+    start adbd
+    start oneios_treble
+
+on nonencrypted
+    trigger oneios_treble_start
+
+on property:vold.decrypt=trigger_restart_framework
+    trigger oneios_treble_start
+
+on property:ro.oneios.treble.boot_ready=1 && property:ro.crypto.state=encrypted
+    trigger oneios_treble_start
+
+on property:ro.oneios.treble.boot_ready=1 && property:ro.crypto.state=unencrypted
+    trigger oneios_treble_start
+
+on property:ro.oneios.treble.boot_ready=1 && property:ro.crypto.state=unsupported
+    trigger oneios_treble_start
+
+# Once adbd opens /dev/usb-ffs/adb/ep0 and sets sys.usb.ffs.ready=1, bind ffs.adb and UDC
+# directly in configfs so root ADB enumerates over USB with zero Android framework.
+# oneios-treble-init also scans /config/usb_gadget/* dynamically for non-g1/b.1 gadgets.
+on property:sys.usb.ffs.ready=1 && property:ro.oneios.treble.standalone=1
+    write /config/usb_gadget/g1/idVendor 0x18d1
+    write /config/usb_gadget/g1/idProduct 0x4e11
+    write /config/usb_gadget/g1/configs/b.1/strings/0x409/configuration "adb"
+    symlink /config/usb_gadget/g1/functions/ffs.adb /config/usb_gadget/g1/configs/b.1/f1
+    symlink /config/usb_gadget/g1/configs/b.1 /config/usb_gadget/g1/os_desc/b.1
+    write /config/usb_gadget/g1/UDC ${sys.usb.controller}
+    setprop sys.usb.state adb
+
+# Ensure vendor init.target.rc cannot keep a HIDL or AIDL HWC composer alive on DRM master.
+on property:init.svc.vendor.hwcomposer-2-4=running
+    stop vendor.hwcomposer-2-4
+
+on property:init.svc.vendor.hwcomposer-2-4=restarting
+    stop vendor.hwcomposer-2-4
+
+on property:init.svc.vendor.hwcomposer-2-3=running
+    stop vendor.hwcomposer-2-3
+
+on property:init.svc.vendor.hwcomposer-2-3=restarting
+    stop vendor.hwcomposer-2-3
+
+on property:init.svc.vendor.hwcomposer-2-2=running
+    stop vendor.hwcomposer-2-2
+
+on property:init.svc.vendor.hwcomposer-2-2=restarting
+    stop vendor.hwcomposer-2-2
+
+on property:init.svc.vendor.hwcomposer-2-1=running
+    stop vendor.hwcomposer-2-1
+
+on property:init.svc.vendor.hwcomposer-2-1=restarting
+    stop vendor.hwcomposer-2-1
+
+on property:init.svc.vendor.hwcomposer-3=running
+    stop vendor.hwcomposer-3
+
+on property:init.svc.vendor.hwcomposer-3=restarting
+    stop vendor.hwcomposer-3
+
+on property:init.svc.vendor.graphics.composer-3=running
+    stop vendor.graphics.composer-3
+
+on property:init.svc.vendor.graphics.composer-3=restarting
+    stop vendor.graphics.composer-3
+
+on property:init.svc.vendor.qti.hardware.display.composer=running
+    stop vendor.qti.hardware.display.composer
+
+on property:init.svc.vendor.qti.hardware.display.composer=restarting
+    stop vendor.qti.hardware.display.composer
+
+on property:init.svc.vendor.qti.hardware.display.composer-service=running
+    stop vendor.qti.hardware.display.composer-service
+
+on property:init.svc.vendor.qti.hardware.display.composer-service=restarting
+    stop vendor.qti.hardware.display.composer-service
+
+on property:init.svc.vendor.samsung.hardware.graphics.composer=running
+    stop vendor.samsung.hardware.graphics.composer
+
+on property:init.svc.vendor.samsung.hardware.graphics.composer=restarting
+    stop vendor.samsung.hardware.graphics.composer
+
+service oneios_treble /system/bin/sh /system/bin/oneios-treble-init
+    user root
+    group root
+    oom_score_adjust 0
+    seclabel u:r:su:s0
+    disabled
+    oneshot
