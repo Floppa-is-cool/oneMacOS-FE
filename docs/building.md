@@ -3651,3 +3651,7 @@ cargo run    --manifest-path tools/oneios-gui/Cargo.toml
 ### Radeon compiler cache inputs
 
 The existing Radeon add-on build enables the Mesa shader cache. Its build ID is stable across restaging and changes with the Mesa pin, patch set or iOS toolchain inputs. An existing build directory configured without the cache is reconfigured on its next Radeon build. See [the Radeon cache notes](gpu.md#radeon-air-shader-reuse-and-persistent-cache) for the runtime cache location, rollback switches and hardware validation.
+
+## Experimental SM-X520 build
+
+Follow the [FE build instructions](../fe/BUILD.md) for the native subset and paired preflight APK. Its releases exclude firmware.

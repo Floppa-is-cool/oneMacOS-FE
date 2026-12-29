@@ -1,3 +1,5 @@
+> **OneMacOS-FE** — [experimental SM-X520 port](fe/README.md). Start with non-takeover GPU checks. The upstream status below covers other hardware.
+
 # OneiOS
 
 > [!WARNING]

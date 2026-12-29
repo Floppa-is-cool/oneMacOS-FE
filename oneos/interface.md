@@ -956,3 +956,7 @@ available; do not clear data automatically. After the command exits, run
 `iKernel root ready`. Repair never starts iOS.
 Preparation releases the stage lock on every return, so a follow-up check
 does not need a delay. Concurrent operations still fail with a busy message.
+
+### Experimental SM-X520 controller
+
+[OneMacOS-FE](../fe/README.md) retains ABI 1. Its stage requires a fresh root-owned directory, the supplied config and a matching APK. The switch accepts `--fe-preflight` before guest preparation and requires `--fe-session` for a manual session. The controller exposes only preflight.

@@ -2344,3 +2344,7 @@ shows direct Vulkan scanout evidence from the latest session and keeps the user'
 Older tools omit this evidence. The reported SM-S731B log from runtime 0.1.121 recorded
 `first frame queued directly from Vulkan` and `first flip committed`. Host replay confirmed the
 new summary field. Refresh rate, memory policy and thermal safeguards are unchanged.
+
+## OneMacOS-FE local artifacts
+
+The [SM-X520 experiment](../fe/README.md) pairs its APK with the runtime file list and switch script hashes. The local APK has a separate package name and test certificate.

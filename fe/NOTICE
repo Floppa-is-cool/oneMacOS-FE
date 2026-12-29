@@ -1,0 +1,11 @@
+OneMacOS-FE 0.1.125-fe1, experimental SM-X520 build
+OneiOS e0ba5e34dc81dfe7ce5e2ecfa873506e3e3ee1c6
+OneOS a0415b96d5b37bec46780b7b9018f7fc8582954b
+iDroid 1a7bdada05131e92e64c99215f5cbeb6381c6528
+
+The following notice is retained from the pinned v0.1.125 release used for
+the macOS guest, Reims and supporting binaries. This native subset omits
+the iOS plug-ins and kernel, Gunyah, and the Turnip driver. The FE controller
+uses the OneOS compatibility model. Local sources build xnuhost, ikernel,
+ikernel-gpuhost and x520. See the accompanying sources for changes, the
+individual license terms and contributors. No Apple system image is included.

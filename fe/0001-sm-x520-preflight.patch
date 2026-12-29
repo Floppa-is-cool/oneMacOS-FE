@@ -1,0 +1,52 @@
+diff --git a/app-android/core/model/src/main/kotlin/com/fahadali/oneos/core/model/OneiosGpuSupport.kt b/app-android/core/model/src/main/kotlin/com/fahadali/oneos/core/model/OneiosGpuSupport.kt
+index 9133bd2..7a7e949 100644
+--- a/app-android/core/model/src/main/kotlin/com/fahadali/oneos/core/model/OneiosGpuSupport.kt
++++ b/app-android/core/model/src/main/kotlin/com/fahadali/oneos/core/model/OneiosGpuSupport.kt
+@@ -241,6 +241,21 @@ object OneiosGpuSupport {
+         }
+     }
+
++    /** FE controller only. Eligibility permits the live probe, never a support claim. */
++    fun x520Candidate(f: Facts): Boolean =
++        f.model.equals("SM-X520", true) && f.device.equals("gts10fewifi", true) &&
++            f.soc.lowercase(Locale.ROOT) in setOf("s5e8855", "exynos1580", "exynos 1580") &&
++            !isMali(f) && !f.egl.contains("adreno", true) &&
++            (f.gpuRenderer.isBlank() || Regex("""(?i)(Samsung )?Xclipse 540""").matches(f.gpuRenderer.trim())) &&
++            f.vulkanVersion?.matches(Regex("""1\.[0-9]+(\.[0-9]+)?""")) == true &&
++            vulkanTooOld(f.vulkanVersion) == false && evaluate(f) !is Result.Unsupported
++
++    // The full OneOS launcher doesn't have FE runtime pairing. Keep its original refusal.
++    fun evaluateFe(f: Facts): Result =
++        if (x520Candidate(f)) Result.Unknown
++        else evaluateIkernel(f) as? Result.Unsupported
++            ?: Result.Unsupported("Requires SM-X520 with Xclipse 540", Kind.IKERNEL_UNSUPPORTED)
++
+     /** Includes hosted-only GPUs and the Vulkan floor for phones that use the system driver. */
+     fun evaluateIkernel(f: Facts): Result {
+         val base = evaluate(f)
+diff --git a/app-android/core/model/src/test/kotlin/com/fahadali/oneos/core/model/OneiosGpuSupportTest.kt b/app-android/core/model/src/test/kotlin/com/fahadali/oneos/core/model/OneiosGpuSupportTest.kt
+index 12e3e46..14220c7 100644
+--- a/app-android/core/model/src/test/kotlin/com/fahadali/oneos/core/model/OneiosGpuSupportTest.kt
++++ b/app-android/core/model/src/test/kotlin/com/fahadali/oneos/core/model/OneiosGpuSupportTest.kt
+@@ -11,6 +11,21 @@ import org.junit.Test
+
+ /** The device and capability refusals of OneiOS #549, and what stays allowed. */
+ class OneiosGpuSupportTest {
++    @Test fun x520IsProbeOnlyAndOtherExynosDevicesStayBlocked() {
++        val tab = Facts("SM-X520", "gts10fewifi", "s5e8855", "samsung", "", "1.3.0")
++        assertTrue(OneiosGpuSupport.evaluateIkernel(tab) is Result.Unsupported)
++        for (soc in listOf("s5e8855", "Exynos 1580", "Exynos1580")) {
++            assertEquals(Result.Unknown, OneiosGpuSupport.evaluateFe(tab.copy(soc = soc)))
++        }
++        for (other in listOf(tab.copy(model = "SM-X620"), tab.copy(model = "SM-X526B"),
++            tab.copy(model = "SM-A566B", device = "a56x"), tab.copy(device = "gts10fepwifi"),
++            tab.copy(soc = "s5e8845"), tab.copy(soc = ""), tab.copy(egl = "mali"),
++            tab.copy(gpuRenderer = "Xclipse 5400"), tab.copy(vulkanVersion = null),
++            tab.copy(vulkanVersion = "1.2.99"), tab.copy(vulkanVersion = "1.3.bad"))) {
++            assertTrue(other.toString(), OneiosGpuSupport.evaluateFe(other) is Result.Unsupported)
++        }
++    }
++
+     private fun unsupported(f: Facts): Result.Unsupported {
+         val r = OneiosGpuSupport.evaluate(f)
+         assertTrue("expected a refusal, got $r", r is Result.Unsupported)
