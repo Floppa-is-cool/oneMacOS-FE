@@ -7240,3 +7240,7 @@ exclusive MMAP playback. The [NX809J profile](redmagic.md) starts on the
 shared mixer that recovered playback. The [au Galaxy S22](s22.md) matches
 SCG13 model and device on taro with SM8450 and keeps
 Samsung bridges and Treble haptics. Both profiles require iKernel and hardware Metal.
+
+## SM-X520 Wi-Fi experiment
+
+The [FE profile](../fe/README.md) matches SM-X520, gts10fewifi and Exynos 1580 together. Treble display discovery keeps SGPU separate from Exynos DSI. Live presentation, input, wireless, audio, thermal behavior and recovery remain unverified.

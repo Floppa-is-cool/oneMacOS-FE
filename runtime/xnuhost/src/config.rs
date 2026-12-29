@@ -489,7 +489,7 @@ pub struct Host(pub &'static HostDevice);
 impl Host {
     /// These profiles retain the iKernel and hardware Metal requirements of their automatic boots.
     fn requires_metal(self) -> bool {
-        matches!(self.0.name, "galaxy-s22" | "redmagic-11-pro-plus")
+        matches!(self.0.name, "galaxy-tab-s10-fe-wifi" | "galaxy-s22" | "redmagic-11-pro-plus")
     }
 }
 impl PartialEq for Host {
@@ -4559,10 +4559,15 @@ mod tests;
 #[test]
 fn tests_fold_ipsw_profile() {
     let dir = tests::testdir("fold-ipsw-profile");
+    let tablet_props = tests::x520_props(&dir);
     let exynos_props = tests::s24_exynos_props(&dir);
     for row in bhw::host_table() {
         let mut config = Config::new();
         config.set("host-device", row.name).unwrap();
+        if row.name == "galaxy-tab-s10-fe-wifi" {
+            config.set("host-props", &tablet_props).unwrap();
+            assert!(config.host_info_line().unwrap().contains("takeover=untested engine=ikernel metal=required"));
+        }
         if row.name == "galaxy-s24-exynos" {
             config.set("host-props", &exynos_props).unwrap();
         }

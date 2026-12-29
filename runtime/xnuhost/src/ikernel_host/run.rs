@@ -1722,6 +1722,27 @@ mod tests {
     }
 
     #[test]
+    fn x520_native_macos_scanout() {
+        for (w, h, turn) in [(2304, 1440, 0), (1440, 2304, 270)] {
+            let p = guest_display_plan(
+                w,
+                h,
+                90,
+                crate::config::PanelRotate::Auto,
+                GuestOs::MacOs,
+                Some((2304, 1440)),
+                Some(249),
+            );
+            assert_eq!(p.panel, Panel { width: 2304, height: 1440, hz: 90 });
+            assert_eq!((p.scanout_turn, p.touch_rotate, p.ppi), (turn, turn, 249));
+            let args =
+                gpu_host_argv("/rt/bin/ikernel-gpuhost", p.panel, p.scanout_turn, None, true, Some((w, h)), false);
+            assert!(args.join(" ").contains("--mode 2304x1440"));
+            assert!(!args.iter().any(|a| a == "--driver"));
+        }
+    }
+
+    #[test]
     fn guest_display_plan_rotates_s24_ultra_for_macos_and_keeps_ios_unchanged() {
         use crate::config::PanelRotate;
 

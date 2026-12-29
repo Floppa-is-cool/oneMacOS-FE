@@ -383,3 +383,5 @@ Listen for separation and distortion during steady playback and after pauses.
 The cell bridge distinguishes a modem route from a confirmed data slot.
 See [Identifying the mobile data slot](../../docs/hardware.md#identifying-the-mobile-data-slot)
 for the fallback when Android's telephony registry is unavailable.
+
+The [SM-X520 experiment](../../fe/README.md) adds an exact-match Treble display profile with untested takeover status. It reuses the macOS bridges unchanged.

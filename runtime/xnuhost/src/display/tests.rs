@@ -396,6 +396,13 @@ fn kms_mode_is_the_largest_then_fastest() {
         kind: if preferred { kms::MODE_TYPE_PREFERRED } else { 0 },
         ..Default::default()
     };
+    let tablet = [m(2304, 1440, 60, true), m(2304, 1440, 90, false), m(2560, 1600, 90, true)];
+    assert_eq!(kms::x520_mode("exynos-drm", 16, &tablet).unwrap().vrefresh, 90);
+    assert_eq!(kms::x520_mode("exynos-drmdpu", 16, &[m(1440, 2304, 90, true)]).unwrap().hdisplay, 1440);
+    assert!(kms::x520_mode("exynos-drm", 16, &tablet[..1]).is_none());
+    assert!(kms::x520_mode("exynos-drm", 16, &tablet[2..]).is_none());
+    assert!(kms::x520_mode("sgpu", 16, &tablet).is_none());
+    assert!(kms::x520_mode("exynos-drm", 11, &tablet).is_none());
     // a lower One UI resolution at the same rate, listed first and preferred, does not win over the native size
     let list =
         [m(1080, 2340, 120, true), m(1440, 3120, 60, false), m(1440, 3120, 120, false), m(720, 1560, 120, false)];

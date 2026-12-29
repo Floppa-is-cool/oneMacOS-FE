@@ -1468,6 +1468,18 @@ mod kms {
             .copied()
     }
 
+    // Never synthesize timings. The FE handoff needs the advertised internal panel mode.
+    pub fn x520_mode(driver: &str, connector: u32, modes: &[ModeInfo]) -> Option<ModeInfo> {
+        if !is_exynos_drm_driver(driver) || connector_type_name(connector) != "DSI" {
+            return None;
+        }
+        modes
+            .iter()
+            .filter(|m| matches!((m.hdisplay, m.vdisplay), (2304, 1440) | (1440, 2304)) && mode_hz(m) == 90)
+            .max_by_key(|m| m.kind & MODE_TYPE_PREFERRED)
+            .copied()
+    }
+
     /// Picks a same-resolution (`hdisplay x vdisplay`) mode with a different refresh rate than `target` for a 2-step
     /// atomic modeset bounce (`bounce -> target`) when a panel DDIC stayed at a lower VRR rate while DRM's cached CRTC
     /// mode already matched `target`. Prefers a rate that also differs from `avoid_hz` (the stuck VRR rate) and is as
@@ -4248,8 +4260,14 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
             skipped.push(format!("{connector} {kind}-{} {why} ({} modes)", conn.connector_type_id, conn.count_modes));
             continue;
         }
-        let Some(mode) = kms::pick_mode(&modes[..conn.count_modes as usize]) else {
-            skipped.push(format!("{connector} {kind}-{} only 0x0 modes", conn.connector_type_id));
+        let available = &modes[..conn.count_modes as usize];
+        let mode = if c.host.is_some_and(|h| h.0.name == "galaxy-tab-s10-fe-wifi") {
+            kms::x520_mode(&drm_driver, conn.connector_type, available)
+        } else {
+            kms::pick_mode(available)
+        };
+        let Some(mode) = mode else {
+            skipped.push(format!("{connector} {kind}-{} no usable mode", conn.connector_type_id));
             continue;
         };
         let mut enc = kms::Encoder {

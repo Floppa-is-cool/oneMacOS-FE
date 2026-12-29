@@ -458,7 +458,7 @@ const NONE: &[&str] = &[];
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
 // A SoC or platform is a fallback only when the Android phone identity is incomplete.
-static TABLE: [HostDevice; 27] = [
+static TABLE: [HostDevice; 28] = [
     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
     // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
@@ -1275,6 +1275,18 @@ static TABLE: [HostDevice; 27] = [
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: false,
     },
+    // Experimental Wi-Fi tablet. KMS reports the actual scan direction and timing.
+    HostDevice {
+        name: "galaxy-tab-s10-fe-wifi",
+        label: "Galaxy Tab S10 FE Wi-Fi (SM-X520, experimental)",
+        models: &["SM-X520"],
+        devices: &["gts10fewifi"],
+        socs: &["s5e8855", "exynos1580", "exynos 1580"],
+        platforms: &["s5e8855"],
+        config: &["panel-fallback=2304x1440@90", "hw-backend-display=treble", "hw-backend-fallback=1"],
+        env: &[],
+        takeover: false,
+    },
     // Galaxy S25 FE (SM-S731*, r13s, Exynos 2400 / s5e9945, erd9945; issue #432, docs/port-handoff/s25-fe.md,
     // profiles/host-galaxy-s25-fe-s5e9945.toml). [F] SM-S731B, r13s, s5e9945, board platform erd9945, kernel
     // 6.1.162-android14-11, DRM card1-DSI-1 1080x2340@120hs/60hs/60phs, Samsung Xclipse 940 (Vulkan 1.3.304 ANGLE).
@@ -1500,7 +1512,7 @@ pub fn host_match(f: &HostFacts) -> Option<(&'static HostDevice, String)> {
     let any_case = |list: &[&str], value: &str| !value.is_empty() && list.iter().any(|s| s.eq_ignore_ascii_case(value));
     // A35 defaults are confined to the exact model and board verified by the contributor.
     if let Some(e) = TABLE.iter().find(|e| {
-        e.name == "galaxy-a35"
+        matches!(e.name, "galaxy-a35" | "galaxy-tab-s10-fe-wifi")
             && any_case(e.models, &f.model)
             && any_case(e.devices, &f.device)
             && any_case(e.socs, &f.soc_model)
@@ -1555,6 +1567,7 @@ pub fn host_match(f: &HostFacts) -> Option<(&'static HostDevice, String)> {
                     | "galaxy-s22"
                     | "galaxy-s22-ultra"
                     | "galaxy-a35"
+                    | "galaxy-tab-s10-fe-wifi"
                     | "galaxy-s25-fe"
                     | "galaxy-s24-exynos"
                     | "redmagic-11-pro-plus"
@@ -1658,6 +1671,9 @@ pub fn host_choose(
     let f = host_read(props_file, root).map_err(|_| format!("cannot read the property file {props_file}"))?;
     if let Some(e) = named {
         // This experimental row uses device-specific display workarounds, so even a forced profile must match.
+        if e.name == "galaxy-tab-s10-fe-wifi" && host_match(&f).is_none_or(|(matched, _)| matched.name != e.name) {
+            return Err("SM-X520 / gts10fewifi / Exynos 1580 required".to_owned());
+        }
         if e.name == "galaxy-s24-exynos" && host_match(&f).is_none_or(|(matched, _)| matched.name != e.name) {
             return Err("galaxy-s24-exynos needs SM-S921B / e1s / s5e9945".to_owned());
         }
@@ -1784,6 +1800,26 @@ mod tests {
             soc_model: soc.to_owned(),
             props: true,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn x520_requires_all_three_properties() {
+        let name = "galaxy-tab-s10-fe-wifi";
+        for soc in ["s5e8855", "Exynos 1580", "Exynos1580"] {
+            let (row, _) = host_match(&facts("SM-X520", "gts10fewifi", "", soc)).unwrap();
+            assert_eq!(row.name, name);
+            assert!(!row.takeover);
+        }
+        for (m, d, s) in [
+            ("SM-X620", "gts10fewifi", "s5e8855"),
+            ("SM-X520", "a56x", "s5e8855"),
+            ("SM-X520", "gts10fewifi", ""),
+            ("SM-X520N", "gts10fewifi", "s5e8855"),
+            ("", "", "s5e8855"),
+            ("SM-A566B", "a56x", "s5e8855"),
+        ] {
+            assert_ne!(host_match(&facts(m, d, "s5e8855", s)).map(|(r, _)| r.name), Some(name));
         }
     }
 

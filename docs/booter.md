@@ -3804,3 +3804,7 @@ the physical frame that missed its deadline nor measures driver cache hits.
 To turn off replay but keep recording, remove or rename the local `hot.list`
 while the GPU host is stopped. Clear the environment setting to disable both.
 The feature is experimental and has no verified handset frame-time benefit.
+
+## SM-X520 display selection
+
+The [OneMacOS-FE build](../fe/README.md) requires the panel's native 90 Hz Exynos DSI mode and keeps takeover untested. Its standalone GPU check exits before root preparation or Android service changes.

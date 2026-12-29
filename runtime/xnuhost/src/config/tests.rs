@@ -1336,6 +1336,25 @@ fn host_props(dir: &Path, name: &str, model: &str, soc: &str) -> String {
     path.to_str().unwrap().to_owned()
 }
 
+#[test]
+fn x520_paired_config() {
+    let dir = testdir("x520");
+    let mut c = Config::new();
+    c.file(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fe/xnuhost.conf")).unwrap();
+    c.set("host-props", &x520_props(&dir)).unwrap();
+    assert!(c
+        .host_info_line()
+        .unwrap()
+        .starts_with("host-info: device=galaxy-tab-s10-fe-wifi takeover=untested engine=ikernel metal=required "));
+    let _ = fs::remove_dir_all(dir);
+}
+
+pub(super) fn x520_props(dir: &Path) -> String {
+    let path = dir.join("x520.props");
+    write(&path, "[ro.product.model]: [SM-X520]\n[ro.product.device]: [gts10fewifi]\n[ro.soc.model]: [s5e8855]\n");
+    path.to_str().unwrap().to_owned()
+}
+
 /// The Exynos S24 row requires the exact model, device and SoC even when forced.
 pub(super) fn s24_exynos_props(dir: &Path) -> String {
     let path = dir.join("s24-exynos.props");
@@ -2306,7 +2325,12 @@ fn host_device() {
     // Every entry of the table: forced, it finishes, and each of its xnuhost defaults is what the finished config holds.
     let exynos_props = s24_exynos_props(&dir);
     for entry in bhw::host_table() {
-        let props = (entry.name == "galaxy-s24-exynos").then_some(exynos_props.as_str());
+        let tablet = x520_props(&dir);
+        let props = match entry.name {
+            "galaxy-s24-exynos" => Some(exynos_props.as_str()),
+            "galaxy-tab-s10-fe-wifi" => Some(tablet.as_str()),
+            _ => None,
+        };
         let c = rig.finish(props, Some(entry.name), None).unwrap();
         assert!(c.host == Some(Host(entry)));
         // the row's hw-backend settings together (one row may give several: galaxy-a56 haptics and the fallback)
@@ -2413,7 +2437,12 @@ fn host_rows_leave_boot_args_room() {
     let rig = HostRig { image, meminfo: meminfo.to_str().unwrap().into(), root: root.to_str().unwrap().into() };
     let exynos_props = s24_exynos_props(&dir);
     for entry in bhw::host_table() {
-        let props = (entry.name == "galaxy-s24-exynos").then_some(exynos_props.as_str());
+        let tablet = x520_props(&dir);
+        let props = match entry.name {
+            "galaxy-s24-exynos" => Some(exynos_props.as_str()),
+            "galaxy-tab-s10-fe-wifi" => Some(tablet.as_str()),
+            _ => None,
+        };
         let c = rig.finish(props, Some(entry.name), None).unwrap();
         let mut args = c.boot_args.clone();
         timebase_boot_arg(&mut args, BOOT_ARGS_SIZE, 19_200_000).unwrap();
