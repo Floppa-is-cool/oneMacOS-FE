@@ -143,8 +143,8 @@ public final class Preflight extends Activity {
                 append(i.getName());
         }
         remove = button(body, "Remove FE runtime and guest", CARD, AMBER, () -> confirm(Step.REMOVE));
-        text(body, "Built on OneiOS, OneOS and iDroid   ·   FE 3", 13, DIM);
-        show("No SM-X520 boot has been verified.");
+        text(body, "Built on OneiOS, OneOS and iDroid   ·   FE 4", 13, DIM);
+        show("Experimental display fix. Desktop output still needs testing.");
     }
     private void append(String line) {
         history.append(line).append('\n');
@@ -275,7 +275,7 @@ public final class Preflight extends Activity {
                         break;
                     case LOGS:
                         s.logs();
-                        message = "Review the session report below.";
+                        message = "Review the session report before sharing.";
                         break;
                     case REMOVE:
                         s.removeAfterConfirmation();
