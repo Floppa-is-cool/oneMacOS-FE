@@ -105,7 +105,7 @@ public final class Preflight extends Activity {
         space = text(guest, "", 14, DIM);
         text(guest,
             "The runtime is included. macOS downloads from Apple over Wi-Fi. Keep the app open and allow "
-            + "temporary root when asked.",
+                + "temporary root when asked.",
             15, DIM);
         LinearLayout setup = panel(body);
         title = text(setup, "", 20, WHITE);
@@ -120,7 +120,7 @@ public final class Preflight extends Activity {
         text(recovery, "Return to One UI", 19, WHITE).setTypeface(Typeface.DEFAULT_BOLD);
         text(recovery,
             "Hold both volume keys for 3 seconds. If the tablet stays frozen, hold the Side key and Volume "
-            + "Down for at least 7 seconds to restart. Unsaved work may be lost.",
+                + "Down for at least 7 seconds to restart. Unsaved work may be lost.",
             15, DIM);
         LinearLayout tools = panel(body);
         text(tools, "Device report", 19, WHITE).setTypeface(Typeface.DEFAULT_BOLD);
@@ -143,7 +143,7 @@ public final class Preflight extends Activity {
                 append(i.getName());
         }
         remove = button(body, "Remove FE runtime and guest", CARD, AMBER, () -> confirm(Step.REMOVE));
-        text(body, "Built on OneiOS, OneOS and iDroid   ·   FE 2", 13, DIM);
+        text(body, "Built on OneiOS, OneOS and iDroid   ·   FE 3", 13, DIM);
         show("No SM-X520 boot has been verified.");
     }
     private void append(String line) {
@@ -155,8 +155,8 @@ public final class Preflight extends Activity {
         log.setText(history.substring(start));
     }
     private void show(String status) {
-        space.setText(String.format(Locale.ROOT, "%.1f GiB available on /data",
-            new StatFs(Environment.getDataDirectory().getPath()).getAvailableBytes() / 1073741824.0));
+        space.setText(String.format(Locale.ROOT, "%.2f GB available on /data",
+            new StatFs(Environment.getDataDirectory().getPath()).getAvailableBytes() / 10_000_000L / 100.0));
         progress.setVisibility(View.GONE);
         primary.setEnabled(eligible);
         logs.setEnabled(eligible);
@@ -173,25 +173,25 @@ public final class Preflight extends Activity {
             case SETUP:
                 title.setText("1   Set up and check graphics");
                 detail.setText("Verify the included runtime, open hardware Metal and check pixels, "
-                               + "synchronization and display modes while One UI stays active.");
+                    + "synchronization and display modes while One UI stays active.");
                 primary.setText("Set up and check GPU");
                 break;
             case PREPARE:
                 title.setText("2   Prepare macOS");
-                detail.setText("Use a stable Wi-Fi connection and keep 65,000,000 KiB free plus headroom. "
-                               + "The download is about 13.7 GB. You can retry if interrupted.");
+                detail.setText("Preparation requires 60 GB free. Extra space is recommended. Use Wi-Fi. "
+                    + "The download is about 13.7 GB. You can retry if interrupted.");
                 primary.setText("Download and prepare macOS");
                 break;
             case CHECK:
                 title.setText("3   Check readiness");
                 detail.setText("Check the installed guest, hardware graphics, volume keys, battery and "
-                               + "recovery tools. Android stays active.");
+                    + "recovery tools. Android stays active.");
                 primary.setText("Run full preflight");
                 break;
             case BOOT:
                 title.setText("4   Experimental takeover");
                 detail.setText("Review the report first. Save your work and check both volume buttons. The "
-                               + "first test should be a brief boot followed by a return to Android.");
+                    + "first test should be a brief boot followed by a return to Android.");
                 primary.setText("Switch to macOS");
                 break;
             default:
@@ -214,10 +214,10 @@ public final class Preflight extends Activity {
             new AlertDialog.Builder(this)
                 .setTitle(boot ? "Stop One UI and switch?" : "Delete this FE installation?")
                 .setMessage(boot ? "This untested takeover stops Android services. A black screen or restart "
-                                   + "is possible. Hold both volume keys together for 3 seconds to return. "
-                                   + "If frozen, hold Side and Volume Down for at least 7 seconds."
+                            + "is possible. Hold both volume keys together for 3 seconds to return. "
+                            + "If frozen, hold Side and Volume Down for at least 7 seconds."
                                  : "This permanently deletes the FE runtime, macOS installation, guest data, "
-                                   + "downloads and logs. Only continue after returning to One UI.")
+                            + "downloads and logs. Only continue after returning to One UI.")
                 .setView(ack)
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton(boot ? "Start takeover" : "Delete FE data",

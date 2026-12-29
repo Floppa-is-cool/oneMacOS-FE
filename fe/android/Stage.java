@@ -12,6 +12,7 @@ import java.util.zip.ZipFile;
 final class Stage implements AutoCloseable {
     private static final String DIR = "/data/local/tmp/oneios";
     private static final String H = "bin/oneios_root.sh";
+    private static final String FE2_LIST = "00109af111ac4eb12cc53ca84d1d1a108ffafab5ff58ce33b3a22bf7e93f40cf";
     private static final String ROOT =
         "set -eu\numask 077\n[ \"$(id -u)\" = 0 ] || { echo 'Temporary root required'; exit 2; }\n"
         + "[ \"$(getprop ro.product.model):$(getprop ro.product.device)\" = SM-X520:gts10fewifi ] || exit 2\n"
@@ -24,9 +25,9 @@ final class Stage implements AutoCloseable {
     private static final String IDLE =
         "if pidof xnuhost ikernel >/dev/null; then echo 'Session active'; exit 2; fi\n"
         + "if [ -f control/boot ] && [ \"$(cat control/boot)\" = \"$(cat /proc/sys/kernel/random/boot_id)\" "
-          + "]; then\n"
+        + "]; then\n"
         + " case \"$(cat control/state)\" in starting|running|returning) echo 'Session active'; exit 2;; "
-          + "esac\nfi\n";
+        + "esac\nfi\n";
     private static final String OWN = "[ ! -L .fe-owner ] && [ \"$(cat .fe-owner)\" = " + Pins.LIST
         + " ] || { echo 'Existing OneiOS stage left untouched'; exit 2; }\n";
     private static String verify(String file, String hash) {
@@ -123,12 +124,28 @@ final class Stage implements AutoCloseable {
     private String run(String script, String expected) throws Exception {
         return run(script, Collections.emptyList(), expected);
     }
+    // FE 2 used the same root helper, switch and config. Verify before changing either marker.
+    // The existing installer replaces runtime/ only. Never remove the guest or scratch directory.
+    private String upgrade() {
+        return "if [ -f .fe-owner ] && [ ! -L .fe-owner ] && [ \"$(cat .fe-owner)\" = " + FE2_LIST
+            + " ]; then\n"
+            + ("if pidof oneios-tool >/dev/null; then echo 'Finish preparation before updating'; exit 2; "
+               + "fi\n")
+            + helper + verify("runtime.sha256", FE2_LIST) + verify("oneios_switch.sh", Pins.SWITCH)
+            + "[ ! -L runtime ] && [ ! -L config/xnuhost.conf ] && [ ! -L .fe-installed ] || exit 2\n"
+            + ("(cd runtime && sha256sum -c ../runtime.sha256)\ncmp config/xnuhost.conf "
+               + "runtime/lib/x520.conf\n")
+            + "echo 'Updating FE 2 runtime'\n[ ! -L .fe-owner.next ]\necho " + Pins.LIST
+            + " > .fe-owner.next\n"
+            + "if [ -f .fe-installed ]; then mv -f .fe-installed .fe-previous; fi\n"
+            + "mv -f .fe-owner.next .fe-owner\nfi\n";
+    }
     void install() throws Exception {
-        // Only a new, root-owned FE stage or one made by this same build may be changed.
         String status = run(ROOT + "if [ ! -e \"$s\" ] && [ ! -L \"$s\" ]; then\n"
                 + " if pidof xnuhost ikernel >/dev/null; then exit 2; fi\n"
                 + " mkdir -m 700 \"$s\"\n" + ENTER + " echo " + Pins.LIST + " > .fe-owner\nfi\n" + ENTER
-                + OWN + IDLE + "if [ -e .fe-installed ]; then echo '@@INSTALLED'; fi\necho '@@STAGE'",
+                + IDLE + upgrade() + OWN
+                + "if [ -e .fe-installed ]; then echo '@@INSTALLED'; fi\necho '@@STAGE'",
             "@@STAGE");
         if (status.contains("@@INSTALLED\n")) {
             run(paired + "echo '@@VERIFIED'", "@@VERIFIED");
@@ -153,7 +170,7 @@ final class Stage implements AutoCloseable {
             payload.add(path);
         }
         cmd.append("sh " + H + " finish runtime " + files.size()
-            + " 0.1.125-fe1 1 bin/xnuhost 1 0 none none none </dev/null\n"
+            + " 0.1.125-fe3 1 bin/xnuhost 1 0 none none none </dev/null\n"
             + verify("runtime.sha256", Pins.LIST) + verify("oneios_switch.sh", Pins.SWITCH)
             + "cp runtime/lib/x520.conf config/xnuhost.conf\nchmod 600 config/xnuhost.conf\n"
             + "touch .fe-installed\necho '@@RUNTIME'");
@@ -177,12 +194,12 @@ final class Stage implements AutoCloseable {
             throw new IOException("Incomplete hardware or macOS evidence");
     }
     void switchAfterConfirmation() throws Exception {
-        run(paired + IDLE + "sh " + H + " switch 2 1 takeover ikernel-metal", "@@OK switch");
+        run(paired + IDLE + "sh " + H + " switch 3 1 takeover ikernel-metal", "@@OK switch");
     }
     void logs() throws Exception {
         run(paired + "for f in switch.log session/xnuhost.log return.log; do\n"
                 + (" if [ -f \"$f\" ] && [ ! -L \"$f\" ]; then echo \"$f\"; tail -n 40 \"$f\"; "
-                   + "fi\ndone\necho '@@LOGS'"),
+                    + "fi\ndone\necho '@@LOGS'"),
             "@@LOGS");
     }
     void removeAfterConfirmation() throws Exception {

@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="dev.onemacos.fe" android:versionCode="2" android:versionName="0.1.125-fe2">
+    package="dev.onemacos.fe" android:versionCode="3" android:versionName="0.1.125-fe3">
     <uses-sdk android:minSdkVersion="33" android:targetSdkVersion="37"/>
     <application android:label="OneMacOS-FE" android:allowBackup="false"
         android:icon="@drawable/tablet" android:theme="@android:style/Theme.Material.NoActionBar">
