@@ -2632,6 +2632,31 @@ fn pressure_tier_for(path: &[u8], severe: bool, reserve_at_risk: bool, mac: bool
         }
         return Some(0);
     }
+    // Match the macOS session services kept by iDroid (kernel/proc.cpp).
+    // NSFileAccessArbiter needs diskarbitrationd even during a launch burst.
+    // Keep this outside the extension path and leave the One UI reserve in force.
+    if mac
+        && matches!(
+            path.rsplit(|&b| b == b'/').next()?,
+            b"WindowServer"
+                | b"hidd"
+                | b"opendirectoryd"
+                | b"diskarbitrationd"
+                | b"logind"
+                | b"loginwindow"
+                | b"coreaudiod"
+                | b"iconservicesd"
+                | b"launchservicesd"
+                | b"coreservicesd"
+                | b"secinitd"
+                | b"coreauthd"
+                | b"amfid"
+                | b"pboard"
+                | b"xpcproxy"
+        )
+    {
+        return None;
+    }
     (severe
         && !protected_daemon(path)
         && find(path, b".app/").is_none()
@@ -6137,6 +6162,33 @@ pub(crate) mod tests {
         assert_eq!(wait_status_to_darwin(libc::SIGUSR1 | 0x80), 30 | 0x80);
         // WIFSTOPPED(SIGSTOP) -> (17 << 8) | 0x7f
         assert_eq!(wait_status_to_darwin((libc::SIGSTOP << 8) | 0x7f), (17 << 8) | 0x7f);
+    }
+
+    #[test]
+    fn macos_session_daemons_survive_severe_shedding() {
+        for name in [
+            "diskarbitrationd",
+            "opendirectoryd",
+            "WindowServer",
+            "hidd",
+            "coreaudiod",
+            "logind",
+            "loginwindow",
+            "iconservicesd",
+            "launchservicesd",
+            "coreservicesd",
+            "secinitd",
+            "coreauthd",
+            "amfid",
+            "pboard",
+            "xpcproxy",
+        ] {
+            let path = format!("/usr/libexec/{name}");
+            assert_eq!(pressure_tier_for(path.as_bytes(), true, true, true), None, "{name}");
+            assert_eq!(pressure_tier_for(path.as_bytes(), true, true, false), Some(1), "{name}");
+        }
+        assert_eq!(pressure_tier_for(b"/usr/libexec/diskarbitrationd-helper", true, true, true), Some(1));
+        assert_eq!(pressure_tier_for(b"/System/Library/Foo.appex/WindowServer", true, true, true), Some(0));
     }
 
     #[test]
