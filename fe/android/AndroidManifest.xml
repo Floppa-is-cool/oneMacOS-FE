@@ -1,7 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="dev.onemacos.fe.trial8" android:versionCode="9" android:versionName="0.1.125-fe9">
+    package="dev.onemacos.fe.trial8" android:versionCode="10" android:versionName="0.1.125-fe10">
     <uses-sdk android:minSdkVersion="33" android:targetSdkVersion="37"/>
-    <application android:label="OneMacOS FE 9 Test" android:allowBackup="false"
+    <uses-permission android:name="android.permission.USE_BIOMETRIC"/>
+    <application android:label="OneMacOS FE 10 Test" android:allowBackup="false"
         android:icon="@drawable/tablet" android:theme="@android:style/Theme.Material.NoActionBar">
         <activity android:name="dev.onemacos.fe.Preflight" android:exported="true"
             android:configChanges="orientation|screenSize|keyboard|keyboardHidden|navigation|screenLayout|smallestScreenSize|uiMode">

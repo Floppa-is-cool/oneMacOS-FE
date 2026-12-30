@@ -21,6 +21,7 @@ final class Stage implements AutoCloseable {
     private static final String FE6_LIST = "3571f868ee8b448cfee82900e8c9be639f3888bd68a15a77caabdc18a64c22a3";
     private static final String FE7_LIST = "7bfbe4cf405ef28331f50585fb13e43bec582e9b1e0ad1fa24fa66762743438d";
     private static final String FE8_LIST = "cd9a789a72de17af68370b071002280ad3323c668fd21f627ca8f2abecb2e8a1";
+    private static final String FE9_LIST = "d1853cafbb7c7625fbbb749795eaab620917184236a48054cf66dfe991687f9d";
     private static final String ROOT =
         "set -eu\numask 077\n[ \"$(id -u)\" = 0 ] || { echo 'Temporary root required'; exit 2; }\n"
         + "[ \"$(getprop ro.product.model):$(getprop ro.product.device)\" = SM-X520:gts10fewifi ] || exit 2\n"
@@ -50,7 +51,7 @@ final class Stage implements AutoCloseable {
     Stage(String apk, boolean rollback, Consumer<String> report) throws IOException {
         this.rollback = rollback;
         list = rollback ? FE7_LIST : Pins.LIST;
-        version = rollback ? "0.1.125-fe7" : "0.1.125-fe9";
+        version = rollback ? "0.1.125-fe7" : "0.1.125-fe10";
         owner = "[ ! -L .fe-owner ] && [ \"$(cat .fe-owner)\" = " + list
             + " ] || { echo 'Existing OneiOS stage left untouched'; exit 2; }\n";
         this.report = report;
@@ -67,8 +68,9 @@ final class Stage implements AutoCloseable {
         zip.close();
     }
     private ZipEntry entry(String path) throws IOException {
-        // Only these four entries differ. Never fall back to FE 9 for a missing rollback file.
+        // Only these six entries differ. Never fall back to FE 10 for a missing rollback file.
         boolean old = rollback && (path.equals("runtime.sha256") || path.equals("runtime/runtime.json")
+            || path.equals("runtime/bin/xnuhost") || path.equals("runtime/bin/oneios-tool")
             || path.equals("runtime/bin/ikernel") || path.equals("runtime/NOTICE"));
         ZipEntry e = zip.getEntry((old ? "assets/fe7/" : "assets/fe/") + path);
         if (e == null || e.isDirectory() || e.getSize() < 0)
@@ -161,9 +163,9 @@ final class Stage implements AutoCloseable {
         String fresh = "if [ ! -e \"$s\" ] && [ ! -L \"$s\" ]; then\n"
                 + " if pidof xnuhost ikernel >/dev/null; then exit 2; fi\n"
                 + " mkdir -m 700 \"$s\"\n" + ENTER + " echo " + list + " > .fe-owner\nfi\n";
-        String migrate = rollback ? upgrade(Pins.LIST) + upgrade(FE8_LIST)
+        String migrate = rollback ? upgrade(Pins.LIST) + upgrade(FE8_LIST) + upgrade(FE9_LIST)
                 : upgrade(FE2_LIST) + upgrade(FE3_LIST) + upgrade(FE4_LIST) + upgrade(FE5_LIST)
-                + upgrade(FE6_PREVIEW_LIST) + upgrade(FE6_LIST) + upgrade(FE7_LIST) + upgrade(FE8_LIST);
+                + upgrade(FE6_PREVIEW_LIST) + upgrade(FE6_LIST) + upgrade(FE7_LIST) + upgrade(FE8_LIST) + upgrade(FE9_LIST);
         String status = run(ROOT + (rollback ? "" : fresh) + ENTER + IDLE + migrate + owner
                 + "if [ -e .fe-installed ]; then echo '@@INSTALLED'; fi\necho '@@STAGE'",
             "@@STAGE");
@@ -208,13 +210,40 @@ final class Stage implements AutoCloseable {
             "@@OK prepare-macos");
     }
     void check() throws Exception {
+        run(paired + IDLE + "[ ! -L runtime ] && [ ! -L runtime/bin ] && [ ! -L ikernel-macos-root ] || exit 2\n"
+            + verify("runtime/bin/oneios-tool", Objects.requireNonNull(files.get("bin/oneios-tool")))
+            + "./runtime/bin/oneios-tool fwprep fe-mac-jobs ikernel-macos-root\necho @@JOBS", "@@JOBS");
         String result = run(paired + IDLE + "sh ./oneios_switch.sh --check", "PREFLIGHT OK");
         if (!result.contains("FE Vulkan probe OK\n") || !result.contains("Hardware Metal preflight: ok")
             || !result.contains("iKernel macOS root ready") || !result.contains("takeover=untested"))
             throw new IOException("Incomplete hardware or macOS evidence");
     }
-    void switchAfterConfirmation(long versionCode) throws Exception {
-        run(paired + IDLE + "sh " + H + " switch " + versionCode + " 1 takeover ikernel-metal", "@@OK switch");
+    void switchAfterConfirmation(long versionCode, byte[] request) throws Exception {
+        String checked = paired + IDLE + "[ ! -L runtime ] && [ ! -L runtime/bin ] || exit 2\n"
+            + verify("runtime/bin/oneios-tool", Objects.requireNonNull(files.get("bin/oneios-tool")));
+        // The helper holds the touchscreen open until the native reader starts.
+        // Its only credential input is stdin. The socket holds no data on disk.
+        String serve = checked + "if [ -S .fe-wifi-once ] && [ ! -L .fe-wifi-once ]; then unlink .fe-wifi-once; fi\n"
+            + "exec ./runtime/bin/oneios-tool fwprep fe-wifi-once\n";
+        Process relay = new ProcessBuilder("su", "-c", serve).redirectErrorStream(true).start();
+        try {
+            try (OutputStream out = relay.getOutputStream()) {
+                out.write(request);
+            } finally {
+                java.util.Arrays.fill(request, (byte)0);
+            }
+            BufferedReader stream = new BufferedReader(new InputStreamReader(relay.getInputStream()));
+            String line;
+            do {
+                line = stream.readLine();
+                if (line == null) throw new IOException("Session handoff failed before switching");
+            } while (!line.startsWith("@@JOIN-READY "));
+            report.accept(line.endsWith("touch held") ? "Touchscreen held open" : "Touchscreen hold unavailable");
+            run(paired + IDLE + "sh " + H + " switch " + versionCode + " 1 takeover ikernel-metal", "@@OK switch");
+        } catch (Exception ex) {
+            relay.destroy();
+            throw ex;
+        }
     }
     void logs() throws Exception {
         // The latest host log stays in session/ until the next switch. Keep startup and
@@ -246,14 +275,14 @@ final class Stage implements AutoCloseable {
                 + " recent | LC_ALL=C grep -E 'ikernel: (enter_image|posix_spawn) .*/"
                 + "(TextEdit|Calculator|Safari|System Settings|Terminal|Preview)( |$)' | tail -n 10 | cut -c1-240\n"
                 + " echo 'Hardware and performance'\n"
-                + " hardware() { LC_ALL=C grep -oE 'ikernel: (Mac direct file lookup enabled"
+                + " hardware() { LC_ALL=C grep -oE 'HAL (AIDL|1[.][01])|bluetooth: the AIDL HAL( refused initialize| called back)?|ikernel: (Mac direct file lookup enabled"
                 + "|enter_image pid [0-9]+ /[A-Za-z0-9_./ -]+/(airportd|WiFiAgent|powerd|bluetoothd)$"
                 + "|battery link: (connected, [0-9]+%( charging)?|no initial reading|a write failed)"
-                + "|battery: the bridge did not open|net uplink: (published )?primary=[a-zA-Z0-9_-]+"
-                + "|wifi control: (listening|cannot listen|scan done: [0-9]+ networks|join failed|join could not start|power [01](: errno [0-9]+)?)"
+                + "|battery: the bridge did not open|net uplink: (published )?primary=[a-zA-Z0-9_-]+( nameservers=[0-9]+)?"
+                + "|wifi control: (listening|cannot listen|scan done: [0-9]+ networks|join done: associated|DHCP lease( refused| [0-9]+s)|link down|join failed|join could not start|power [01](: errno [0-9]+)?)"
                 + "|wifi: unhandled APPLE80211 req=[0-9]+ set=[01]"
-                + "|bt: (listening|cannot listen|off|guest client connected|HCI open failed|controller did not become ready)"
-                + "|input: power key (down|up)|side key: sent Lock Screen shortcut)'; }\n"
+                + "|bt: (listening|cannot listen|off( [(]no Bluetooth HAL registered)?|guest client connected|HCI open failed|controller did not become ready)"
+                + "|input: power key (down|up)|side key: backlight (on|off)|FE Wi-Fi: (handoff failed|no join requested|join queued|join unavailable))'; }\n"
                 + " { early | hardware | head -n 18; recent | hardware | tail -n 12; } | LC_ALL=C sort -u\n"
                 + " echo 'Menu bar services'\n"
                 + " menu() { LC_ALL=C grep -E 'ikernel: (enter_image pid [0-9]+ .*/(MenuBarAgent|SystemUIServer)$|pid [0-9]+ .*/(MenuBarAgent|SystemUIServer)[)] exits, status)' | cut -c1-300; }\n"
