@@ -1,6 +1,6 @@
 # OneMacOS-FE handover for the next Codex session
 
-**Fix macOS app crashes and launches that never produce a usable window.** The owner now confirms that **finger touch and S Pen work** on the Galaxy Tab S10 FE Wi-Fi (SM-X520, gts10fewifi). Preserve the current input behavior. Recheck it after changes. The owner did not identify the exact build in this latest update.
+**Fix macOS app crashes and launches that never produce a usable window.** The owner confirms that **finger touch and S Pen work** on the Galaxy Tab S10 FE Wi-Fi (SM-X520, gts10fewifi). Preserve that behavior. The latest report identifies runtime FE 7 and confirms both input paths delivered frames. The owner also confirmed the missing menu bar.
 
 ## Start here
 
@@ -8,10 +8,10 @@ Use [FE 7](https://github.com/Floppa-is-cool/oneMacOS-FE/releases/tag/v0.1.125-f
 
 | Evidence | What remains open |
 | --- | --- |
-| The owner previously saw a working lock screen, pointer, Dock and smooth icon bounces. Apps failed to show windows. The wallpaper and menu bar were black. Mouse and keyboard worked. | Identify the first failed app launch. Check the wallpaper and menu bar separately on the current build. |
-| FE 5 recorded repeated `filecoordinationd` signal 11 faults at `0x18482c260`. The stack points to a null disk description in `NSFileAccessArbiter`. | FE 7 restored the missing block storage parent and corrected APFS volume identity. Check whether the same fault recurs. |
-| FE 5 recorded repeated `ControlCenter` signal 5 traps at `0x197ccdf4c` in ChronoServices. WallpaperAgent started repeatedly. | The trap's precise cause and WallpaperAgent's exit reason are unknown. Neither establishes why a clicked app failed. |
-| FE 7 passed 17 focused iKernel, 22 firmware preparation and 12 symbol lookup tests. | Four broader tests were blocked by host memory-copy syscalls returning ENOSYS. No current app-specific crash stack has been supplied. |
+| FE 7 entered Calculator three times. PIDs 250, 253 and 255 exited with code 1 after 134, 106 and 107 ms. System Settings and Terminal entered without a matching exit in the excerpt. | Test the macOS persona correction in the next signed build. Check Calculator first. If it still exits, inspect **Nonzero exit callers** and the matching symbols. Check window creation separately for surviving apps. |
+| FE 7 shows filecoordinationd starting. The filtered log shows no recurrence of the FE 5 null disk description fault. | A truncated report cannot rule out a later fault. |
+| ControlCenter and chronod trap at `0x197ccdf4c`. WallpaperAgent repeatedly exits with code 1. Its restarts filled the desktop start sample. | Check **Menu bar services** for MenuBarAgent and SystemUIServer. No causal link between the ChronoServices trap and Calculator has been established. |
+| The host test reproduced an unwanted mobile persona for the desktop user. The source now preserves the actual macOS spawn identity. | The [FE 8 test APK](fe/FE8.md) is built and signed but unbooted. See [the report](fe/REPORT.md) for test coverage. Keep the existing guest. |
 
 ## Investigation order
 

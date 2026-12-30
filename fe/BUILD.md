@@ -1,4 +1,5 @@
 # Building the FE 7 app with the paired 0.1.125-fe7 runtime
+> For the current FE 8 test controller, follow [the trial build and rollback instructions](FE8.md). The FE 7 commands below describe the tagged FE 7 sources.
 
 Use the full OneMacOS-FE-source.tar.zst release asset, or clone the tagged repository and run `git submodule update --init app external/ikernel-oneios`. GitHub's automatic archives omit submodules. It contains the OneiOS tree, the pinned OneOS app and iDroid trees and both FE patches. Optional iOS authentication and installer submodules are unused. The runtime manifest records the FE code commit e7d03910feac76d5f637328092f59e9301a59316. FE 7 rebuilds iKernel and the Android preparation tool, retaining the 60 GB minimum and pinned guest payload. See REPORT.md for provenance. For a changed tree, record your own commit and dirty status when generating the manifest.
 

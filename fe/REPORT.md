@@ -1,6 +1,28 @@
 # OneMacOS-FE 0.1.125-fe7 | Compatibility report
 
-**FE 7 is host-tested only. It has not been booted on an SM-X520.** See HARDWARE.md for the staged procedure and rollback.
+**The owner booted FE 7 on an SM-X520. The following source changes have only been tested on the host.** See HARDWARE.md for the staged procedure and rollback.
+
+## FE 7 tablet observations
+
+The report identifies runtime `e7d03910feac`. The FE 7 controller passed a hardcoded version code of 6 to the switch helper. The manifest declares 7. The updated controller reads the installed package version.
+
+Calculator PID 250 entered at 14861.242 and exited at 14861.376. Two more launches lasted 106 and 107 ms. All three statuses were `0x100` (exit code 1). The return signal arrived more than 49 seconds after the last Calculator exit. No Calculator signal stack appears. System Settings and Terminal entered, with no matching exit in the excerpt.
+
+The owner saw no menu bar. ControlCenter and chronod repeatedly hit signal 5 at the same ChronoServices address, `0x197ccdf4c`. The nearest public symbol cannot identify the assertion. WallpaperAgent and NotificationCenter exited with code 1. The last framebuffer sample recorded 4,716 successful presents and zero failures. Those counts cannot establish what WindowServer drew. Finger and pen frames reached the guest and One UI restored in place. Check Android touch separately.
+
+## Source changes after FE 7
+
+The prepared macOS user is UID 501, GID 20. When no persona was assigned, the Rust kernel supplied mobile persona 1000 to both PID lookups and XPC bank vouchers. Pinned iDroid `1a7bdada` preserves the spawn persona on macOS. The new isolated Mac fixture failed with 1000 in both fields before the change. It now sees no persona until one is explicitly assigned. The mobile account retains its existing default. The report lacks the failing app's original caller stack, so the role of this difference in the observed exits is still unknown.
+
+With launch logging enabled, macOS app bundles calling exit with a nonzero status now record their PID and caller addresses in one line. The Android report selects app callers separately from desktop restarts and includes bounded addresses in shared cache lookup. MenuBarAgent and SystemUIServer have a separate section. These changes require a rebuilt runtime and controller.
+
+### Host checks on the source changes
+
+On Linux x86-64 with Rust 1.101.0, the 17 focused kernel tests in DISK-DISCOVERY.md passed along with three new cases. Add `macos_desktop_persona mobile_account_keeps_default_persona exit_callers` before `--test-threads=1` in the kernel command. Firmware preparation passed 22 tests and symbol lookup passed 12 with one ignored benchmark. The 95 selected xnuhost checks passed across two runs, including a rerun of the scanout suite outside the socket-restricted sandbox. FE preflight passed all 13 negative cases. Packaging passed 22 tests and macOS preparation passed nine.
+
+Three additional tests in bsd_misc and mach failed writing their guest fixtures before reaching the persona assertions. The host refused self memory copies. These tests remain unverified. No guest checks were disabled.
+
+A non-root JVM fixture retained menu service records and Calculator callers through 90 synthetic wallpaper starts and forwarded the expected addresses to a mock lookup. The FE 7 APK's 49 runtime list entries verified. The upgrade fixture accepted that list, rejected a modified configuration before changing ownership and skipped migration when the pins already matched. The initial fixture checked only the marker transition.
 
 ## FE 7 disk discovery
 
@@ -118,3 +140,12 @@ The intended path is native ARM64 iKernel with Samsung's system Vulkan loader an
 | Distribution | ELF API 33 validation passed for 16 dynamic and 11 static executables or libraries. APK v3 signature, alignment, ZIP and embedded pairing hashes verified. Zstd, extracted tool hashes, 48 runtime payload sizes, modes, hashes and the runtime manifest hash verified. The real installer and root helper staged the package through a simulated adb transport into an isolated non-root fixture. The ordered list matched. The FE 2 JVM installer also streamed the signed APK into a non-root fixture. Interrupted setup recovery, repeat verification, log access, removal, refusal of an FE+, an unrelated stage and a modified switch passed. No Android UI, su manager, guest download on a tablet or physical session was exercised. |
 
 These are targeted tests. No complete device suite ran. Preserve the preflight output and Android build fingerprint with each hardware result.
+
+## FE 8 test APK
+
+See [FE8.md](FE8.md) for installation, recovery and the build record. This local build is **not booted**. Its Android package and test certificate are distinct from FE 7. Both apps use a single verified runtime directory. The kernel, NOTICE and runtime manifest are the only changed files in the staged runtime.
+
+- The release ARM64 kernel compiled. API 33 ELF validation covered 16 dynamic files and 11 static files without failures. The standalone runtime archive matched all 49 hashes and all manifest sizes and modes.
+- The APK passed v3 signature verification, ZIP integrity and alignment checks. Its launcher is dev.onemacos.fe.Preflight in package dev.onemacos.fe.trial8.
+- A non-root JVM test ran Stage.install against the signed APK with a simulated root launcher and the bundled helper's ONEIOS_TEST_ROOT mode. It rejected a modified FE 7 configuration before migration, staged FE 8, verified a repeated install, restored FE 7 and verified a repeated restore. The restored runtime matched the published FE 7 files byte for byte. Sample guest, scratch, downloads and session files retained their hashes throughout.
+- No tablet takeover, GPU probe or app window test ran on this host. Check the desktop and both input methods on the SM-X520 before drawing conclusions about the original symptom.

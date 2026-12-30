@@ -1,6 +1,7 @@
 # OneMacOS-FE 7 | Tablet-only test and rollback
+> **FE 8 Test** installs alongside FE 7 and shares its runtime directory. Follow [the separate install and rollback steps](FE8.md) for the trial.
 
-**FE 7 has only been tested on the build host.** On FE 5 a return to One UI left finger touch unavailable until a restart. Avoid FE 5 takeover. If affected, use the S Pen or keyboard to save work and restart normally. Confirm finger touch in One UI before continuing. An earlier build displayed a scrambled desktop after a normal startup screen. No PC or ADB is required. Stop at any refusal, GPU fault, unexpected heat, artifact or failed return. Have a backup. Keep the hardware buttons accessible. Save all open work before switching.
+**The owner booted FE 7 and reported missing app windows and a missing menu bar.** On FE 5 a return to One UI left finger touch unavailable until a restart. Avoid FE 5 takeover. If affected, use the S Pen or keyboard to save work and restart normally. Confirm finger touch in One UI before continuing. An earlier build displayed a scrambled desktop after a normal startup screen. No PC or ADB is required. Stop at any refusal, GPU fault, unexpected heat, artifact or failed return. Have a backup. Keep the hardware buttons accessible. Save all open work before switching.
 
 ## 1. Install
 
