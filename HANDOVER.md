@@ -2,6 +2,8 @@
 
 ## FE 10 tablet result
 
+[Read the FE 10 investigation](fe/FE10-RESEARCH.md) for the shared Wi-Fi and touch helper, Samsung touchscreen power, WPA3 selection, Xclipse performance and Bluetooth startup.
+
 **On the SM-X520, macOS had no internet, Bluetooth pairing was unavailable, finger touch failed and the desktop lagged.** The S Pen worked. One UI returned in place with SELinux enforcing. Physical finger input in Android after this run remains unconfirmed.
 
 Use the [FE 10 source](https://github.com/Floppa-is-cool/oneMacOS-FE/tree/v0.1.125-fe10) to reproduce this run. The [prerelease](https://github.com/Floppa-is-cool/oneMacOS-FE/releases/tag/v0.1.125-fe10) points to `f34abe3`. The app reported version code 10 and runtime `0.1.125-fe10` built from `01af3901c7ce`. The FE 10 source has been merged into `main`. Use the release tag for an exact comparison. The evidence below summarizes a filtered session report. Missing lines can reflect filtering.
