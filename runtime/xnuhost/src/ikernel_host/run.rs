@@ -198,6 +198,11 @@ pub struct GuestDisplayPlan {
     pub touch_rotate: u32,
 }
 
+// Scanout maps guest pixels to the portrait panel. Absolute input goes the other way.
+fn x520_pointer_turn(scanout: u32) -> u32 {
+    (360 - scanout % 360) % 360
+}
+
 /// Resolves guest display size, PPI, GPU scanout turn, and touch rotation from the host KMS mode.
 ///
 /// - [`GuestOs::Ios`]: identical to [`guest_panel`] (preserves Fold5 / S24 Ultra iOS behavior unchanged).
@@ -714,6 +719,9 @@ pub fn main(config: &Config) -> i32 {
     start_boot_splash_monitor();
     let explicit_ppi = s.was_set("ikernel-ppi").then_some(s.ppi);
     let mut plan = guest_display_plan(width, height, hz, config.panel_rotate, guest_os, s.panel, explicit_ppi);
+    if is_macos && profile == "galaxy-tab-s10-fe-wifi" && s.input == InputModeSetting::TouchMouse {
+        plan.touch_rotate = x520_pointer_turn(plan.scanout_turn);
+    }
     let panel = plan.panel;
     if is_macos {
         logi!(
@@ -1759,6 +1767,11 @@ mod tests {
             );
             assert_eq!(p.panel, Panel { width: 2304, height: 1440, hz: 90 });
             assert_eq!((p.scanout_turn, p.touch_rotate, p.ppi), (turn, turn, 249));
+            for (x, y) in [(0., 0.), (1., 0.), (0., 1.), (1., 1.), (0.25, 0.5)] {
+                use crate::ikernel_host::touch::rotate_unit_xy;
+                let (u, v) = rotate_unit_xy(x, y, turn);
+                assert_eq!(rotate_unit_xy(u, v, x520_pointer_turn(p.scanout_turn)), (x, y));
+            }
             let args =
                 gpu_host_argv("/rt/bin/ikernel-gpuhost", p.panel, p.scanout_turn, None, true, Some((w, h)), false);
             assert!(args.join(" ").contains("--mode 2304x1440"));

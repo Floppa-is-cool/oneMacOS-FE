@@ -339,6 +339,7 @@ pub struct Touch {
     follow_live: bool,
     protocol: MtProtocol,
     slots: [Slot; SLOTS],
+    pointer_slot: Option<usize>,
     cur: usize,
     dropping: bool,
     /// Protocol A: the contacts of the frame being read, and the one being read now.
@@ -367,6 +368,7 @@ impl Touch {
             follow_live: false,
             protocol: MtProtocol::B,
             slots: [Slot::default(); SLOTS],
+            pointer_slot: None,
             cur: 0,
             dropping: false,
             contacts: Vec::with_capacity(SLOTS),
@@ -514,11 +516,18 @@ impl Touch {
         }
         let out = &mut self.records;
         out.clear();
+        // A single mouse button belongs to one contact, even if Android's first
+        // tracking ID arrives on a nonzero slot. Never transfer an active drag.
+        let mouse = matches!(self.mode, TouchWireMode::TouchMouse { .. });
+        if mouse && self.pointer_slot.is_none() {
+            self.pointer_slot = self.slots.iter().position(|s| s.id >= 0 && s.sent_id < 0);
+        }
         for (i, s) in self.slots.iter_mut().enumerate() {
+            let finger = if mouse { u32::from(self.pointer_slot != Some(i)) } else { i as u32 };
             let phase = if s.sent_id >= 0 && s.id < 0 {
                 Phase::Up
             } else if s.sent_id >= 0 && s.id != s.sent_id {
-                if let Some(up) = Self::encode_contact(self.mode, i as u32, Phase::Up, s.sent_xy.0, s.sent_xy.1) {
+                if let Some(up) = Self::encode_contact(self.mode, finger, Phase::Up, s.sent_xy.0, s.sent_xy.1) {
                     if out.is_empty() {
                         out.extend_from_slice(&wire::time(ns));
                     }
@@ -547,7 +556,7 @@ impl Touch {
                     y = rim.snap_y(y);
                 }
             }
-            if let Some(rec) = Self::encode_contact(self.mode, i as u32, phase, x, y) {
+            if let Some(rec) = Self::encode_contact(self.mode, finger, phase, x, y) {
                 if out.is_empty() {
                     out.extend_from_slice(&wire::time(ns));
                 }
@@ -556,6 +565,9 @@ impl Touch {
             s.sent_id = s.id;
             s.sent = (s.x, s.y);
             s.sent_xy = (x, y);
+            if self.pointer_slot == Some(i) && s.id < 0 {
+                self.pointer_slot = None;
+            }
         }
         out
     }
@@ -1303,6 +1315,7 @@ fn read_main(
     let mut wake = WakeGesture::new(devices.iter().any(|d| d.native_wake));
     let mut taps = AodTaps::Idle;
     // Once per session: the first touch frame iOS was sent (a report without it: no contact reached xnuhost).
+    let mut first_contact = true;
     let mut first_touch = true;
     let mut events = [InputEvent::default(); 64];
     let mut fds = Vec::with_capacity(devices.len() + 1);
@@ -1339,6 +1352,10 @@ fn read_main(
                     let raw_tap = e.kind != EV_KEY;
                     if raw_tap {
                         let Some(t) = d.touch.as_mut() else { continue };
+                        if first_contact && e.kind == EV_ABS && e.code == ABS_MT_TRACKING_ID && e.value >= 0 {
+                            first_contact = false;
+                            logi!("ikernel: input: first contact detected on {}", d.path);
+                        }
                         if e.kind != EV_SYN || e.code != SYN_REPORT {
                             t.event(e, &mut || resync(raw));
                             continue;
@@ -2050,6 +2067,29 @@ pub(crate) mod tests {
         assert!(!accept_touch_device("sec_e-pen", false, false, true));
         assert!(!accept_touch_device("sec_e-pen", false, false, false));
         assert!(!native_wake_source(true, false, "sec_e-pen", &keys));
+    }
+
+    #[test]
+    fn x520_touch_mouse_nonzero_slot_owns_the_drag() {
+        let mut none = || None;
+        let axis = Axis { min: 0, max: 1000 };
+        let mut t = Touch::with_mode(axis, axis, None, TouchWireMode::TouchMouse { rotate_deg: 90 });
+        t.event(&ev(EV_ABS, ABS_MT_SLOT, 3), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 1), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_X, 250), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 500), &mut none);
+        let down = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+        assert_eq!(down[1], wire::ClientMsg::Pointer { buttons: 1, absolute: true, x: 0.5, y: 0.25 });
+        t.event(&ev(EV_ABS, ABS_MT_SLOT, 0), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 2), &mut none);
+        assert!(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none).is_empty());
+        t.event(&ev(EV_ABS, ABS_MT_SLOT, 3), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, -1), &mut none);
+        let up = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+        assert_eq!(up[1], wire::ClientMsg::Pointer { buttons: 0, absolute: true, x: 0.5, y: 0.25 });
+        t.event(&ev(EV_ABS, ABS_MT_SLOT, 0), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_X, 500), &mut none);
+        assert!(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none).is_empty());
     }
 
     #[test]
