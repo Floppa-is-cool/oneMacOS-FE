@@ -460,14 +460,25 @@ impl Bridge {
         };
         *self.brightness_link.lock().unwrap_or_else(|e| e.into_inner()) = bright_srv.clone();
         let br = self.bright.clone();
-        let on_power_key = Box::new(move || {
+        let on_power_key = Box::new(move |toggle: bool| {
             if let Some(b) = br.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                b.key();
+                if toggle {
+                    let on = bright::display_power() != bright::DisplayPower::On;
+                    b.display(on, Some("Mac side key"));
+                    logi!("ikernel: side key: backlight {}", if on { "on" } else { "off" });
+                } else {
+                    b.key();
+                }
             }
         });
         let rim = super::touch::Rim::from_mm(self.paths.touch_rim_mm, self.paths.touch_panel_height_mm);
         *self.input.lock().unwrap_or_else(|e| e.into_inner()) =
             Reader::start(self.panel.clone(), on_power_key, boost.clone(), self.paths.touch_wake, rim);
+        if self.paths.scratch == "/data/ikernel-macos-scratch" {
+            if let Some(net) = self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                net.take_fe_join();
+            }
+        }
         if self.paths.pen_enabled {
             let kg_pen = boost.clone();
             let on_pen_touch = Box::new(move || {

@@ -1109,6 +1109,7 @@ const MAC_DISABLED_AGENTS: &[&str] = &[
     "com.apple.managedcorespotlightd",
     "com.apple.spotlightknowledged.importer",
     "com.apple.spotlightknowledged.updater",
+    "com.apple.metadata.mdwrite",
     "com.apple.findmy.findmylocateagent",
     "com.apple.findmymacmessenger",
     "com.apple.ScreenTimeSettingsAgent",
@@ -1163,7 +1164,7 @@ fn mac_job_program(job: &Dictionary) -> &str {
         .unwrap_or("")
 }
 
-pub(crate) const MAC_LAUNCHD_PRUNE_VERSION: &str = "mac-16\n";
+pub(crate) const MAC_LAUNCHD_PRUNE_VERSION: &str = "mac-16-fe10\n";
 
 /// Enables the macOS 27 MenuBarAgent (`MenuBarQFA = true`) so right-side menu bar status
 /// items and third-party AppKit NSStatusItem scenes appear.
@@ -3772,4 +3773,61 @@ mod tests {
             .unwrap();
         assert!(cached.contains_key("MachServices"));
     }
+}
+// Apply the single iDroid #5118 change on a prepared guest. Rebuilding
+// LaunchAgents from .orig here would also replace the owner's other jobs.
+pub(crate) fn fe_update_mdwrite(root: &Path) -> Result<()> {
+    let lib = root.join("System/Library");
+    let cache = lib.join("xpc/launchd.plist");
+    let agent = lib.join("LaunchAgents/com.apple.metadata.mdwrite.plist");
+    for path in
+        [root.join("System"), lib.clone(), lib.join("xpc"), lib.join("LaunchAgents"), cache.clone(), agent.clone()]
+    {
+        if path.is_symlink() {
+            return Err(errorf!("unexpected symlink in launchd paths"));
+        }
+    }
+    let mut doc = unmarshal(&read_file(&cache)?)?;
+    let jobs = doc
+        .as_dictionary_mut()
+        .and_then(|d| d.get_mut("LaunchDaemons"))
+        .and_then(Value::as_dictionary_mut)
+        .ok_or_else(|| errorf!("missing macOS LaunchDaemons dictionary"))?;
+    let old_len = jobs.len();
+    jobs.retain(|path, job| {
+        let label = job.as_dictionary().and_then(|d| d.get("Label")).and_then(Value::as_string);
+        !(path.starts_with("/System/Library/LaunchAgents/")
+            && (label == Some("com.apple.metadata.mdwrite") || path.ends_with("/com.apple.metadata.mdwrite.plist")))
+    });
+    if jobs.len() != old_len {
+        write_file_atomic_mode(&cache, &marshal_binary(&doc)?, 0o444)?;
+    }
+    if agent.is_file() {
+        let backup = agent.with_extension("plist.fe10-disabled");
+        if backup.try_exists().map_err(path_err("stat", &backup))? {
+            return Err(errorf!("mdwrite backup already exists"));
+        }
+        rename(&agent, &backup)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn fe_mdwrite_only_changes_the_spotlight_agent() {
+    let dir = std::env::temp_dir().join(format!("fe-mdwrite-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let lib = dir.join("System/Library");
+    fs::create_dir_all(lib.join("LaunchAgents")).unwrap();
+    fs::create_dir_all(lib.join("xpc")).unwrap();
+    let key = "/System/Library/LaunchAgents/com.apple.metadata.mdwrite.plist";
+    let cache = lib.join("xpc/launchd.plist");
+    let agent = dir.join(&key[1..]);
+    fs::write(&agent, b"preserve").unwrap();
+    let doc = dict([("LaunchDaemons", dict([(key, s("test")), ("other", s("keep"))]))]);
+    fs::write(&cache, marshal_binary(&doc).unwrap()).unwrap();
+    fe_update_mdwrite(&dir).unwrap();
+    fe_update_mdwrite(&dir).unwrap();
+    assert_eq!(unmarshal(&fs::read(&cache).unwrap()).unwrap(), dict([("LaunchDaemons", dict([("other", s("keep"))]))]));
+    assert_eq!(fs::read(agent.with_extension("plist.fe10-disabled")).unwrap(), b"preserve");
+    fs::remove_dir_all(dir).unwrap();
 }

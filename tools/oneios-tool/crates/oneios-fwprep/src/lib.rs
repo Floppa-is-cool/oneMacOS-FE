@@ -5,6 +5,7 @@
 //! See `docs/port-handoff/fwprep.md` for the Go file -> Rust module map and status.
 
 pub mod aea;
+mod fe_session;
 pub mod flags;
 pub mod plistx;
 pub mod readat;
@@ -59,6 +60,14 @@ pub fn dispatch(args: &[String]) -> Result<()> {
         "data" => data::data_cmd(rest),
         "decrypt" => image::decrypt_cmd(rest),
         "job" => launchd::job_cmd(rest),
+        "fe-wifi-once" if rest.is_empty() => fe_session::serve(),
+        "fe-mac-jobs" if rest.len() == 1 => {
+            let root = std::path::Path::new(&rest[0]);
+            if !launchd::is_mac(root) {
+                return Err(Error::Usage);
+            }
+            macos::fe_update_mdwrite(root)
+        }
         "locale" => locale::locale_cmd(rest),
         "wifi" => wifi::wifi_cmd(rest),
         _ => Err(Error::Usage),

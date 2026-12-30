@@ -5667,7 +5667,6 @@ struct StylusState {
 }
 
 struct HidState {
-    power_press: Option<(c_int, u64)>,
     hid: Vec<HidService>, // the services with a client
     ringer_on: bool,      // the switch's position: at ring until the host says otherwise
     fingers: [FingerState; 5],
@@ -5694,7 +5693,6 @@ impl HidState {
         Self {
             hid: Vec::new(),
             ringer_on: true,
-            power_press: None,
             fingers: [FingerState { down: false, from_edge: false, source: 0, x: 0.0, y: 0.0 }; 5],
             car: car_touch::ReaderState::new(),
             controls: car_touch::ControlReader::new(),
@@ -6915,48 +6913,6 @@ fn motion_properties(node: c_int, rq: &Request) {
     ilog!(kMissing, "motion sensor %d (usage %#x): every %u us (runs at %u us)", m.sensor as c_int, m.usage, us, runs);
 }
 
-// The Mac has an internal keyboard but no phone-style button processor.
-// Wait for release so a held emergency restart never sends a shortcut.
-fn mac_side_key(st: &mut HidState, source: c_int, down: bool, now: u64) {
-    if down {
-        st.power_press.get_or_insert((source, now));
-        return;
-    }
-    let Some((owner, since)) = st.power_press else { return };
-    if owner != source {
-        return;
-    }
-    st.power_press = None;
-    if now.wrapping_sub(since) > 800_000_000 {
-        return;
-    }
-    let Some(idx) = hid_service_for_idx(st, kUsagePageGenericDesktop, kUsageKeyboard) else { return };
-    let d = &mut st.hid[idx];
-    if d.queue.is_null() || d.notify_port == 0 {
-        return;
-    }
-    // Reserve room for every key-up and one wrap gap. With the HID lock
-    // held only the reader can move the head and free more space.
-    let (head, tail) = unsafe {
-        (
-            (&*d.queue.add(1).cast::<AtomicU32>()).load(Ordering::Acquire),
-            (&*d.queue.add(2).cast::<AtomicU32>()).load(Ordering::Acquire),
-        )
-    };
-    if head > kHidQueueSize || tail > kHidQueueSize {
-        return;
-    }
-    let free = if head > tail { head - tail } else { kHidQueueSize - tail + head };
-    if free <= 7 * (4 + core::mem::size_of::<HidKeyboardEvent>() as u32) {
-        return;
-    }
-    // Control-Command-Q requests Lock Screen through the ordinary login UI.
-    for (key, pressed) in [(0xe0, true), (0xe3, true), (0x14, true), (0x14, false), (0xe3, false), (0xe0, false)] {
-        enqueue_key(d, kUsagePageKeyboard, key, pressed, 0);
-    }
-    logf!("ikernel: side key: sent Lock Screen shortcut");
-}
-
 fn input_from_host(in_: &hostlink::Input) {
     if in_.kind == hostlink::input::kSensor && in_.a == hostlink::kAmbientLight as u32 {
         update_ambient_light(in_.x, in_.y, in_.z, in_.time_ns);
@@ -6970,9 +6926,6 @@ fn input_from_host(in_: &hostlink::Input) {
     }
     let mut st = hid_lock();
     if in_.kind == hostlink::input::kDisconnected {
-        if st.power_press.is_some_and(|(owner, _)| owner == in_.source) {
-            st.power_press = None;
-        }
         if st.stylus.in_range && st.stylus.source == in_.source {
             if let Some(s_idx) = hid_service_for_idx(&st, kUsagePageDigitizer, kUsageStylus) {
                 stylus_from_host(&mut st, s_idx, environment_hid::StylusSample::default(), true, 0);
@@ -7134,13 +7087,6 @@ fn input_from_host(in_: &hostlink::Input) {
         }
     } else if in_.kind == hostlink::input::kKey {
         let page = in_.a >> 16;
-        if page == kUsagePageConsumer && identity::mac() {
-            match in_.a & 0xffff {
-                0x30 => return mac_side_key(&mut st, in_.source, in_.b != 0, now_ns()),
-                0xe9 | 0xea => st.power_press = None,
-                _ => {}
-            }
-        }
         let usage = in_.a & 0xffff;
         // All non-keyboard buttons, including the telephony-page Action Button (0x0b/0x2d),
         // go through the consumer-control service: backboardd's button processor reads its
@@ -12937,29 +12883,6 @@ mod tests {
         assert_eq!(kev.len(), size_of::<HidKeyboardEvent>());
         let ke = unsafe { kev.as_ptr().cast::<HidKeyboardEvent>().read_unaligned() };
         assert_eq!(({ ke.e.usage_page }, { ke.e.usage }, { ke.e.down }), (0x07, 0x04, 1));
-
-        {
-            let mut st = hid_lock();
-            let mut off = kb_q[2] as usize;
-            mac_side_key(&mut st, 8, true, 0);
-            mac_side_key(&mut st, 8, true, 980_000_000);
-            mac_side_key(&mut st, 8, false, 1_000_000_000);
-            mac_side_key(&mut st, 8, true, 0);
-            mac_side_key(&mut st, 3, false, 42);
-            assert_eq!(kb_q[2] as usize, off);
-            mac_side_key(&mut st, 8, false, 100_000_000);
-            for (key, down) in [(224, 1), (227, 1), (20, 1), (20, 0), (227, 0), (224, 0)] {
-                let (next, raw) = read_entry(&kb_q, off);
-                let ev = unsafe { raw.as_ptr().cast::<HidKeyboardEvent>().read_unaligned() };
-                assert_eq!(({ ev.e.usage_page }, { ev.e.usage }, { ev.e.down }), (7, key, down));
-                off = next;
-            }
-            assert_eq!(kb_q[2] as usize, off);
-            kb_q[1] = kb_q[2] + 128;
-            mac_side_key(&mut st, 8, true, 0);
-            mac_side_key(&mut st, 8, false, 10);
-            assert_eq!(kb_q[2] as usize, off);
-        }
 
         // 3. IDTP two-finger horizontal+vertical scroll respects --touch-rotate 0|90|180|270.
         let mut cursor_off = next_off;

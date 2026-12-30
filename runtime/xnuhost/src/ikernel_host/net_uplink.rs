@@ -304,6 +304,49 @@ impl UplinkStart {
 }
 
 impl NetUplink {
+    // The tablet app holds one user-supplied request in a root-only process
+    // while Android stops. No saved Android networks, files or command-line keys.
+    pub(super) fn take_fe_join(&self) {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        const ENDPOINT: &str = "/data/.fe-wifi-once";
+        let Ok(mut stream) = UnixStream::connect(ENDPOINT) else { return };
+        let mut cred = libc::ucred { pid: 0, uid: !0, gid: !0 };
+        let mut len = std::mem::size_of_val(&cred) as libc::socklen_t;
+        // SAFETY: ucred and length are valid for the connected socket.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                std::ptr::from_mut(&mut cred).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 || cred.uid != 0 {
+            return;
+        }
+        let _ = std::fs::remove_file(ENDPOINT);
+        let mut packet = [0u8; CTL_JOIN_LEN];
+        let result = if stream.set_read_timeout(Some(Duration::from_secs(2))).is_err()
+            || stream.read_exact(&mut packet).is_err()
+        {
+            "handoff failed"
+        } else if packet[0] == 0 {
+            "no join requested"
+        } else if packet[39] == KEY_PASSPHRASE
+            && matches!(self.control.as_ref().and_then(|c| c.ctl.request(-1, CTL_OP_JOIN, &packet)), Some((0, _)))
+        {
+            "join queued"
+        } else {
+            "join unavailable"
+        };
+        for b in &mut packet {
+            // SAFETY: the stack packet is exclusively ours.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        logi!("ikernel: FE Wi-Fi: {}", result);
+    }
     /// Starts the takeover uplink manager using the discovered primary Wi-Fi STA interface (falling back to `"wlan0"`),
     /// writing `<scratch>/resolv.conf` and `<scratch>/uplink.state` (and `<root_parent>/network-v4` when
     /// `root_parent` is given).
