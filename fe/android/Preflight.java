@@ -20,11 +20,11 @@ public final class Preflight extends Activity {
     private static final int BLUE = 0xff9ec4ff, INK = 0xff10131a, WHITE = 0xfff4f6fb, CARD = 0xff20242c,
                              DIM = 0xffb5bdcc, AMBER = 0xffffce89;
     private static final AtomicBoolean ACTIVE = new AtomicBoolean();
-    private enum Step { SETUP, PREPARE, CHECK, BOOT, LOGS, REMOVE }
+    private enum Step { SETUP, PREPARE, CHECK, BOOT, LOGS, RESTORE, REMOVE }
     private Step next = Step.SETUP;
     private boolean eligible;
     private TextView title, detail, note, log, space;
-    private Button primary, logs, remove;
+    private Button primary, logs, restore, remove;
     private ProgressBar progress;
     private String device;
     private final StringBuilder history = new StringBuilder();
@@ -98,15 +98,15 @@ public final class Preflight extends Activity {
             return i;
         });
         setContentView(scroll);
-        text(body, "OneMacOS-FE", 34, WHITE).setTypeface(Typeface.DEFAULT_BOLD);
+        text(body, "OneMacOS FE 8 Test", 34, WHITE).setTypeface(Typeface.DEFAULT_BOLD);
         text(body, "Experimental   •   " + device, 14, DIM);
         LinearLayout guest = panel(body);
         text(guest, "macOS 27.2.1", 26, WHITE).setTypeface(Typeface.DEFAULT_BOLD);
         text(guest, "26B131   /   Native ARM64 iKernel   /   Samsung Vulkan", 15, BLUE);
         space = text(guest, "", 14, DIM);
         text(guest,
-            "The runtime is included. macOS downloads from Apple over Wi-Fi. Keep the app open and allow "
-                + "temporary root when asked.",
+            "Keep FE 7 installed. Setup updates the shared runtime and reuses your prepared guest. "
+                + "Use only one controller at a time. Restore the FE 7 runtime here before going back.",
             15, DIM);
         LinearLayout setup = panel(body);
         title = text(setup, "", 20, WHITE);
@@ -144,8 +144,14 @@ public final class Preflight extends Activity {
             if (i != null && (i.isExternal() || i.supportsSource(InputDevice.SOURCE_TOUCHSCREEN)))
                 append(i.getName());
         }
+        restore = button(body, "Restore FE 7 runtime", CARD, BLUE, () ->
+            new AlertDialog.Builder(this).setTitle("Restore FE 7 runtime?")
+                .setMessage("This replaces the runtime and keeps your guest, downloads and logs. "
+                    + "Wait for confirmation before opening the original FE 7 app.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Restore", (dlg, i) -> start(Step.RESTORE)).show());
         remove = button(body, "Remove FE runtime and guest", CARD, AMBER, () -> confirm(Step.REMOVE));
-        text(body, "Built on OneiOS, OneOS and iDroid   ·   FE 7", 13, DIM);
+        text(body, "Built on OneiOS, OneOS and iDroid   ·   FE 8 Test", 13, DIM);
         show("Check finger touch in One UI first. Desktop services and apps may still crash.");
     }
     private void append(String line) {
@@ -165,6 +171,7 @@ public final class Preflight extends Activity {
         progress.setVisibility(View.GONE);
         primary.setEnabled(eligible);
         logs.setEnabled(eligible);
+        restore.setEnabled(eligible);
         remove.setEnabled(eligible);
         note.setText(status);
         if (!eligible) {
@@ -228,7 +235,7 @@ public final class Preflight extends Activity {
             new AlertDialog.Builder(this)
                 .setTitle(boot ? "Stop One UI and switch?" : "Delete this FE installation?")
                 .setMessage(boot ? "FE 5 caused a reported loss of finger touch in One UI until restart. "
-                            + "FE 7 is unverified. Hold both volume keys for 3 seconds to return. "
+                            + "FE 8 is unverified. Hold both volume keys for 3 seconds to return. "
                             + "If frozen, hold Side and Volume Down for at least 7 seconds."
                                  : "This permanently deletes the FE runtime, macOS installation, guest data, "
                             + "downloads and logs. Only continue after returning to One UI.")
@@ -268,6 +275,7 @@ public final class Preflight extends Activity {
         }
         primary.setEnabled(false);
         logs.setEnabled(false);
+        restore.setEnabled(false);
         remove.setEnabled(false);
         progress.setVisibility(View.VISIBLE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -276,7 +284,7 @@ public final class Preflight extends Activity {
         new Thread(() -> {
             Step after = current;
             String message;
-            try (Stage s = new Stage(getApplicationInfo().sourceDir, line -> runOnUiThread(() -> {
+            try (Stage s = new Stage(getApplicationInfo().sourceDir, action == Step.RESTORE, line -> runOnUiThread(() -> {
                 append(line);
                 note.setText(line.replace("@@STEP ", "").replace("@@OK receive runtime ", "Installing "));
             }))) {
@@ -301,13 +309,18 @@ public final class Preflight extends Activity {
                         message = "Preflight passed. Check input and app windows before continued use.";
                         break;
                     case BOOT:
-                        s.switchAfterConfirmation();
+                        s.switchAfterConfirmation(getPackageManager().getPackageInfo(getPackageName(), 0).getLongVersionCode());
                         after = Step.SETUP;
                         message = "Switch requested. If Android stays active, read the session logs.";
                         break;
                     case LOGS:
                         s.logs();
                         message = "Review the session report before sharing.";
+                        break;
+                    case RESTORE:
+                        s.install();
+                        after = Step.SETUP;
+                        message = "FE 7 runtime restored. Open the original FE 7 app.";
                         break;
                     case REMOVE:
                         s.removeAfterConfirmation();
@@ -318,6 +331,8 @@ public final class Preflight extends Activity {
                         throw new IllegalStateException();
                 }
             } catch (Exception ex) {
+                if (action == Step.RESTORE)
+                    after = Step.SETUP;
                 if (action == Step.BOOT)
                     after = Step.CHECK;
                 message = ex.toString();

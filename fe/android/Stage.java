@@ -19,6 +19,7 @@ final class Stage implements AutoCloseable {
     // The early downloads-branch build predated lookup on stripped caches.
     private static final String FE6_PREVIEW_LIST = "94114887242683fea56e4c25d786366c410157ba6f7884c32543b1d76a0176bb";
     private static final String FE6_LIST = "3571f868ee8b448cfee82900e8c9be639f3888bd68a15a77caabdc18a64c22a3";
+    private static final String FE7_LIST = "7bfbe4cf405ef28331f50585fb13e43bec582e9b1e0ad1fa24fa66762743438d";
     private static final String ROOT =
         "set -eu\numask 077\n[ \"$(id -u)\" = 0 ] || { echo 'Temporary root required'; exit 2; }\n"
         + "[ \"$(getprop ro.product.model):$(getprop ro.product.device)\" = SM-X520:gts10fewifi ] || exit 2\n"
@@ -34,8 +35,8 @@ final class Stage implements AutoCloseable {
         + "]; then\n"
         + " case \"$(cat control/state)\" in starting|running|returning) echo 'Session active'; exit 2;; "
         + "esac\nfi\n";
-    private static final String OWN = "[ ! -L .fe-owner ] && [ \"$(cat .fe-owner)\" = " + Pins.LIST
-        + " ] || { echo 'Existing OneiOS stage left untouched'; exit 2; }\n";
+    private final String list, owner, version;
+    private final boolean rollback;
     private static String verify(String file, String hash) {
         return "[ -f " + file + " ] && [ ! -L " + file + " ] || exit 2\n"
             + "echo '" + hash + "  " + file + "' | sha256sum -c -\n";
@@ -45,13 +46,18 @@ final class Stage implements AutoCloseable {
     private final String helper, paired;
     private final Map<String, String> setup, files;
 
-    Stage(String apk, Consumer<String> report) throws IOException {
+    Stage(String apk, boolean rollback, Consumer<String> report) throws IOException {
+        this.rollback = rollback;
+        list = rollback ? FE7_LIST : Pins.LIST;
+        version = rollback ? "0.1.125-fe7" : "0.1.125-fe8";
+        owner = "[ ! -L .fe-owner ] && [ \"$(cat .fe-owner)\" = " + list
+            + " ] || { echo 'Existing OneiOS stage left untouched'; exit 2; }\n";
         this.report = report;
         zip = new ZipFile(apk);
         setup = sums("setup.sha256");
         files = sums("runtime.sha256");
         helper = verify(H, Objects.requireNonNull(setup.get("oneios_root.sh")));
-        paired = ROOT + ENTER + OWN + helper + verify("runtime.sha256", Pins.LIST)
+        paired = ROOT + ENTER + owner + helper + verify("runtime.sha256", list)
             + verify("oneios_switch.sh", Pins.SWITCH)
             + verify("oneios_return.sh", Objects.requireNonNull(files.get("scripts/oneios_return.sh")))
             + "cmp config/xnuhost.conf runtime/lib/x520.conf\n";
@@ -60,7 +66,10 @@ final class Stage implements AutoCloseable {
         zip.close();
     }
     private ZipEntry entry(String path) throws IOException {
-        ZipEntry e = zip.getEntry("assets/fe/" + path);
+        // Only these four entries differ. Never fall back to FE 8 for a missing rollback file.
+        boolean old = rollback && (path.equals("runtime.sha256") || path.equals("runtime/runtime.json")
+            || path.equals("runtime/bin/ikernel") || path.equals("runtime/NOTICE"));
+        ZipEntry e = zip.getEntry((old ? "assets/fe7/" : "assets/fe/") + path);
         if (e == null || e.isDirectory() || e.getSize() < 0)
             throw new IOException("Missing asset " + path);
         return e;
@@ -130,9 +139,10 @@ final class Stage implements AutoCloseable {
     private String run(String script, String expected) throws Exception {
         return run(script, Collections.emptyList(), expected);
     }
-    // FE 2 through FE 6 used the same root helper and switch. Verify before changing either marker.
+    // FE 2 through FE 7 used the same root helper and switch. Verify before changing either marker.
     // The existing installer replaces runtime/ only. Never remove the guest or scratch directory.
     private String upgrade(String priorList) {
+        if (priorList.equals(list)) return "";
         return "if [ -f .fe-owner ] && [ ! -L .fe-owner ] && [ \"$(cat .fe-owner)\" = " + priorList
             + " ]; then\n"
             + ("if pidof oneios-tool >/dev/null; then echo 'Finish preparation before updating'; exit 2; "
@@ -141,29 +151,31 @@ final class Stage implements AutoCloseable {
             + "[ ! -L runtime ] && [ ! -L config/xnuhost.conf ] && [ ! -L .fe-installed ] || exit 2\n"
             + ("(cd runtime && sha256sum -c ../runtime.sha256)\ncmp config/xnuhost.conf "
                + "runtime/lib/x520.conf\n")
-            + "echo 'Updating FE runtime'\n[ ! -L .fe-owner.next ]\necho " + Pins.LIST
+            + "echo 'Updating FE runtime'\n[ ! -L .fe-owner.next ]\necho " + list
             + " > .fe-owner.next\n"
             + "if [ -f .fe-installed ]; then mv -f .fe-installed .fe-previous; fi\n"
             + "mv -f .fe-owner.next .fe-owner\nfi\n";
     }
     void install() throws Exception {
-        String status = run(ROOT + "if [ ! -e \"$s\" ] && [ ! -L \"$s\" ]; then\n"
+        String fresh = "if [ ! -e \"$s\" ] && [ ! -L \"$s\" ]; then\n"
                 + " if pidof xnuhost ikernel >/dev/null; then exit 2; fi\n"
-                + " mkdir -m 700 \"$s\"\n" + ENTER + " echo " + Pins.LIST + " > .fe-owner\nfi\n" + ENTER
-                + IDLE + upgrade(FE2_LIST) + upgrade(FE3_LIST) + upgrade(FE4_LIST) + upgrade(FE5_LIST)
-                + upgrade(FE6_PREVIEW_LIST) + upgrade(FE6_LIST) + OWN
+                + " mkdir -m 700 \"$s\"\n" + ENTER + " echo " + list + " > .fe-owner\nfi\n";
+        String migrate = rollback ? upgrade(Pins.LIST)
+                : upgrade(FE2_LIST) + upgrade(FE3_LIST) + upgrade(FE4_LIST) + upgrade(FE5_LIST)
+                + upgrade(FE6_PREVIEW_LIST) + upgrade(FE6_LIST) + upgrade(FE7_LIST);
+        String status = run(ROOT + (rollback ? "" : fresh) + ENTER + IDLE + migrate + owner
                 + "if [ -e .fe-installed ]; then echo '@@INSTALLED'; fi\necho '@@STAGE'",
             "@@STAGE");
         if (status.contains("@@INSTALLED\n")) {
             run(paired + "echo '@@VERIFIED'", "@@VERIFIED");
             return;
         }
-        run(ROOT + ENTER + OWN + IDLE + "mkdir -p bin config\n[ ! -L bin/helper.tmp ]\ncat > bin/helper.tmp\n"
+        run(ROOT + ENTER + owner + IDLE + "mkdir -p bin config\n[ ! -L bin/helper.tmp ]\ncat > bin/helper.tmp\n"
                 + verify("bin/helper.tmp", setup.get("oneios_root.sh"))
                 + "chmod 700 bin/helper.tmp\nmv -f bin/helper.tmp " + H + "\necho '@@HELPER'",
             Collections.singletonList("oneios_root.sh"), "@@HELPER");
         List<String> payload = new ArrayList<>();
-        StringBuilder cmd = new StringBuilder(ROOT + ENTER + OWN + IDLE + helper);
+        StringBuilder cmd = new StringBuilder(ROOT + ENTER + owner + IDLE + helper);
         for (String p : Arrays.asList("boot_status.sh", "OneOSBootStatus.dex", "oneos_boot_icon.png")) {
             cmd.append("sh " + H + " script " + p + " " + entry(p).getSize() + " " + setup.get(p) + "\n");
             payload.add(p);
@@ -177,8 +189,8 @@ final class Stage implements AutoCloseable {
             payload.add(path);
         }
         cmd.append("sh " + H + " finish runtime " + files.size()
-            + " 0.1.125-fe7 1 bin/xnuhost 1 0 none none none </dev/null\n"
-            + verify("runtime.sha256", Pins.LIST) + verify("oneios_switch.sh", Pins.SWITCH)
+            + " " + version + " 1 bin/xnuhost 1 0 none none none </dev/null\n"
+            + verify("runtime.sha256", list) + verify("oneios_switch.sh", Pins.SWITCH)
             + "cp runtime/lib/x520.conf config/xnuhost.conf\nchmod 600 config/xnuhost.conf\n"
             + "touch .fe-installed\necho '@@RUNTIME'");
         run(cmd.toString(), payload, "@@RUNTIME");
@@ -200,8 +212,8 @@ final class Stage implements AutoCloseable {
             || !result.contains("iKernel macOS root ready") || !result.contains("takeover=untested"))
             throw new IOException("Incomplete hardware or macOS evidence");
     }
-    void switchAfterConfirmation() throws Exception {
-        run(paired + IDLE + "sh " + H + " switch 6 1 takeover ikernel-metal", "@@OK switch");
+    void switchAfterConfirmation(long versionCode) throws Exception {
+        run(paired + IDLE + "sh " + H + " switch " + versionCode + " 1 takeover ikernel-metal", "@@OK switch");
     }
     void logs() throws Exception {
         // The latest host log stays in session/ until the next switch. Keep startup and
@@ -232,6 +244,15 @@ final class Stage implements AutoCloseable {
                 + " echo 'Application starts'\n"
                 + " recent | LC_ALL=C grep -E 'ikernel: (enter_image|posix_spawn) .*/"
                 + "(TextEdit|Calculator|Safari|System Settings|Terminal|Preview)( |$)' | tail -n 10 | cut -c1-240\n"
+                + " echo 'Menu bar services'\n"
+                + " menu() { LC_ALL=C grep -E 'ikernel: (enter_image pid [0-9]+ .*/(MenuBarAgent|SystemUIServer)$|pid [0-9]+ .*/(MenuBarAgent|SystemUIServer)[)] exits, status)' | cut -c1-300; }\n"
+                + " { early | menu | head -n 6; recent | menu | tail -n 6; } | LC_ALL=C sort -u\n"
+                + " echo 'Nonzero exit callers'\n"
+                + " callers() { LC_ALL=C grep -E 'ikernel: exit[(]-?[0-9]+[)] pid [0-9]+ /System/.*[/](Finder|TextEdit|Calculator|Safari|System Settings|Terminal|Preview|MenuBarAgent|SystemUIServer|WallpaperAgent|NotificationCenter) [[]' | cut -c1-512; }\n"
+                + " firstcallers() { { early; recent; } | callers | LC_ALL=C grep -E \"$1\" | head -n \"$2\"; }\n"
+                + " selected=$( { firstcallers '/System/Applications/' 6; firstcallers '/(MenuBarAgent|SystemUIServer) ' 2;"
+                + " firstcallers '/(Finder|WallpaperAgent|NotificationCenter) ' 3; } | LC_ALL=C sort -u )\n"
+                + " printf '%s\\n' \"$selected\"\n"
                 + " echo 'First named faults'\n"
                 + " early | LC_ALL=C grep -E 'ikernel: (guest .*pid [0-9]+.*signal [0-9]|host fault|fatal:|os_fault_with_payload)"
                 + "|VK_ERROR_|device lost|GPU fault' | head -n 8 | cut -c1-320\n"
@@ -253,7 +274,8 @@ final class Stage implements AutoCloseable {
                 + " traces() { LC_ALL=C grep -E -A 14 'ikernel: guest .*/(Finder|TextEdit|Calculator|Safari|System Settings|Terminal|Preview|WallpaperAgent|MenuBarAgent|ControlCenter|filecoordinationd|diskarbitrationd|chronod) pid [0-9]+.*signal [0-9]' | LC_ALL=C grep -E 'ikernel: (guest .*pid [0-9]+.*signal [0-9]| +frame +[0-9]+ 0x[0-9a-fA-F]+)' | cut -c1-320; }\n"
                 + " stack=$( { early | traces | head -n 24; recent | traces | tail -n 24; } )\n"
                 + " printf '%s\\n' \"$stack\"\n"
-                + " addrs=$( { early | focus | addresses | head -n 16; recent | focus | addresses | tail -n 16; printf '%s\\n' \"$stack\" | LC_ALL=C grep -oE 'frame +[0-9]+ 0x[0-9a-fA-F]{8,16}' | LC_ALL=C grep -oE '0x[0-9a-fA-F]+'; early | faults | addresses | head -n 12; } | LC_ALL=C sort -u | head -n 64 )\n"
+                + " addrs=$( { printf '%s\\n' \"$selected\" | LC_ALL=C grep -oE '0x[0-9a-fA-F]{8,16}' | LC_ALL=C sort -u | head -n 32;"
+                + " early | focus | addresses | head -n 16; recent | focus | addresses | tail -n 16; printf '%s\\n' \"$stack\" | LC_ALL=C grep -oE 'frame +[0-9]+ 0x[0-9a-fA-F]{8,16}' | LC_ALL=C grep -oE '0x[0-9a-fA-F]+'; early | faults | addresses | head -n 12; } | LC_ALL=C sort -u | head -n 64 )\n"
                 + " if [ -n \"$addrs\" ]; then\n"
                 + "  root=\"$PWD/ikernel-macos-root\"\n"
                 + "  cache=\n"

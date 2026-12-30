@@ -1,9 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="dev.onemacos.fe" android:versionCode="7" android:versionName="0.1.125-fe7">
+    package="dev.onemacos.fe.trial8" android:versionCode="8" android:versionName="0.1.125-fe8">
     <uses-sdk android:minSdkVersion="33" android:targetSdkVersion="37"/>
-    <application android:label="OneMacOS-FE" android:allowBackup="false"
+    <application android:label="OneMacOS FE 8 Test" android:allowBackup="false"
         android:icon="@drawable/tablet" android:theme="@android:style/Theme.Material.NoActionBar">
-        <activity android:name=".Preflight" android:exported="true"
+        <activity android:name="dev.onemacos.fe.Preflight" android:exported="true"
             android:configChanges="orientation|screenSize|keyboard|keyboardHidden|navigation|screenLayout|smallestScreenSize|uiMode">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
