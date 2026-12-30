@@ -77,12 +77,17 @@ impl Sys {
 /// memory, which is this process's memory).
 fn log_frames(tid: c_int, uc: *const ucontext_t) {
     let mut buf = [0u8; 1024];
+    format_frames(tid, uc, &mut buf);
+    logf!("%s", buf.as_ptr());
+}
+
+fn format_frames(tid: c_int, uc: *const ucontext_t, buf: &mut [u8]) {
     let mut n = 0;
     // SAFETY: uc is the live frame; snprintf writes within the stated sizes; the frame records are checked to lie in
     // the guest range before they are read.
     unsafe {
         let m = &(*uc).uc_mcontext;
-        let header = crate::log::append(&mut buf, &mut n, |out, cap| {
+        let header = crate::log::append(buf, &mut n, |out, cap| {
             libc::snprintf(out, cap, c"[%d]   from %#llx lr %#llx".as_ptr(), tid, m.pc, m.regs[30])
         });
         let mut fp = m.regs[29];
@@ -95,7 +100,7 @@ fn log_frames(tid: c_int, uc: *const ucontext_t) {
             if f[1] == 0 {
                 break;
             }
-            let complete = crate::log::append(&mut buf, &mut n, |out, cap| {
+            let complete = crate::log::append(buf, &mut n, |out, cap| {
                 libc::snprintf(out, cap, c" %#llx".as_ptr(), f[1] & 0xffffffffff)
             });
             if !complete || f[0] <= fp {
@@ -105,7 +110,32 @@ fn log_frames(tid: c_int, uc: *const ucontext_t) {
             i += 1;
         }
     }
-    logf!("%s", buf.as_ptr());
+}
+
+// An app can call exit(1) during initialization without reaching the fault
+// handler. Keep callers in one record and the buffer off the hot syscall path.
+#[cold]
+#[inline(never)]
+fn log_app_exit(tid: c_int, uc: *const ucontext_t, status: c_int) {
+    // SAFETY: the executable path is stable while handling this guest's trap.
+    let exe = crate::global::cbuf(unsafe { &*crate::g_exe_path.get() });
+    if exe.to_bytes().windows(5).any(|s| s == b".app/") {
+        let mut buf = [0u8; 512];
+        format_frames(tid, uc, &mut buf);
+        logf!("ikernel: exit(%d) pid %d %s %s", status, proc::self_pid(), exe.as_ptr(), buf.as_ptr());
+    }
+}
+
+#[test]
+fn exit_callers_keep_pc_and_lr_without_a_frame_chain() {
+    // SAFETY: this test context has only integer, byte and raw pointer fields.
+    let mut uc: ucontext_t = unsafe { core::mem::zeroed() };
+    uc.uc_mcontext.pc = 0x180123456;
+    uc.uc_mcontext.regs[30] = 0x180987654;
+    uc.uc_mcontext.regs[29] = 1; // unaligned
+    let mut buf = [0u8; 512];
+    format_frames(47, &uc, &mut buf);
+    assert_eq!(crate::global::cbuf(&buf), c"[47]   from 0x180123456 lr 0x180987654");
 }
 
 pub fn bsd_name(n: c_int) -> &'static CStr {
@@ -218,6 +248,9 @@ fn dispatch_call(th: *mut ThreadHost, uc: *mut ucontext_t) {
             a.copy_from_slice(&x[..9]);
         }
         ilog!(kEnter, "[%d] > %s(%#llx, %#llx, %#llx, %#llx)", tid, bsd_name(n).as_ptr(), a[0], a[1], a[2], a[3]);
+        if n == gen::B_exit && a[0] as c_int != 0 && log_on(Log::kLaunch) && crate::identity::mac() {
+            log_app_exit(tid, uc, a[0] as c_int);
+        }
         if log_on(Log::kTrap) && log_on(Log::kCaller) {
             log_frames(tid, uc);
         }
