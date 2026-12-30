@@ -112,11 +112,8 @@ impl Cred {
 
 pub const kAuthIdNone: u32 = u32::MAX - 100; // Darwin KAUTH_UID_NONE / KAUTH_GID_NONE
 
-/// The persona a process runs in (kNoPersona: none, or no such process): the one it was
-/// spawned into, or its parent's. A process no spawn put into one is in none on the phone's
-/// root, as this kernel has always answered there, and in the system persona on any other
-/// (the watch's): its containermanagerd refuses a client that is in no persona. The one answer
-/// for every caller, persona(2) and the task's bank voucher alike.
+/// No assigned persona, or no such process. effective_persona applies the same
+/// platform defaults for persona(2) and the task's bank voucher.
 pub const kNoPersona: u32 = 0xffffffff;
 pub const kSystemPersona: u32 = 99; // PERSONA_SYSTEM_UID
 pub const kMobilePersona: u32 = 1000;
@@ -3951,7 +3948,9 @@ fn effective_persona(persona: u32, uid: u32) -> u32 {
     // Mobile applications need a bank persona when XPC sends their identity to
     // containermanagerd. launchd can spawn them with uid 501 without explicit
     // persona attributes; an absent bank persona makes group lookups fail.
-    if persona == kNoPersona && uid == 501 {
+    // macOS also uses 501 for its first local account (darwin:staff). Keep
+    // its actual spawn identity instead of claiming the mobile user's UUID.
+    if persona == kNoPersona && uid == 501 && !identity::mac() {
         return kMobilePersona;
     }
     if persona == kNoPersona && identity::watch() {
@@ -6162,6 +6161,43 @@ pub(crate) mod tests {
         assert_eq!(wait_status_to_darwin(libc::SIGUSR1 | 0x80), 30 | 0x80);
         // WIFSTOPPED(SIGSTOP) -> (17 << 8) | 0x7f
         assert_eq!(wait_status_to_darwin((libc::SIGSTOP << 8) | 0x7f), (17 << 8) | 0x7f);
+    }
+
+    #[test]
+    fn mobile_account_keeps_default_persona() {
+        if !isolated_guest_root("proc::tests::mobile_account_keeps_default_persona") {
+            return;
+        }
+        assert!(identity::ios());
+        assert_eq!(effective_persona(kNoPersona, 501), kMobilePersona);
+        assert_eq!(effective_persona(kNoPersona, 502), kNoPersona);
+        assert_eq!(effective_persona(1234, 501), 1234);
+    }
+
+    #[test]
+    fn macos_desktop_persona_matches_spawn_and_bank() {
+        if !isolated_guest_root("proc::tests::macos_desktop_persona_matches_spawn_and_bank") {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("ikernel-mac-persona-{}", std::process::id()));
+        let cache = root.join("System/Library/Caches/idroid");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("identity"), b"machine=Mac16,1\n").unwrap();
+        path::set_root(&CString::new(root.to_str().unwrap()).unwrap());
+        shm::init();
+        init_first(42);
+        assert!(identity::mac());
+        std::fs::remove_dir_all(root).unwrap();
+
+        // SAFETY: this isolated process owns the freshly initialized process table.
+        unsafe { (*self_ptr()).cred = Cred::of(501, 20) };
+        let task = bank_identity();
+        assert_eq!((task.euid, task.egid), (501, 20));
+        assert_eq!((persona_of_pid(42), task.persona), (kNoPersona, kNoPersona));
+
+        // SAFETY: this isolated process owns the freshly initialized process table.
+        unsafe { adopt_persona(self_ptr(), &[1234, 0, 0, 0]) };
+        assert_eq!((persona_of_pid(42), bank_identity().persona), (1234, 1234));
     }
 
     #[test]

@@ -1290,6 +1290,27 @@ pub fn volume_after_fork(child: bool) {
     g_volume_fds_lock.unlock();
 }
 
+// Some Mac clients report the same gain every 50 ms. Retain the newest
+// complete record and replay it once whenever the audio link reconnects.
+#[derive(Default)]
+struct VolumeRelay {
+    last: Option<[u8; 8]>,
+    pending: bool,
+}
+
+impl VolumeRelay {
+    fn update(&mut self, record: [u8; 8]) {
+        if record[..4] == kVolumeMagic.to_ne_bytes() && self.last != Some(record) {
+            self.last = Some(record);
+            self.pending = true;
+        }
+    }
+
+    fn reconnect(&mut self) {
+        self.pending = self.last.is_some();
+    }
+}
+
 /// The guest's records, to the app that plays the sound: nothing comes back.
 extern "C" fn volume_main(arg: *mut c_void) -> *mut c_void {
     let in_fd = arg as isize as c_int;
@@ -1385,16 +1406,13 @@ extern "C" fn volume_main(arg: *mut c_void) -> *mut c_void {
     unsafe {
         let mut client: c_int = -1;
         let mut record = [0u8; 8];
-        let mut last = [0u8; 8]; // the guest's latest, for a client that comes
-        let mut have_last = false;
-        let mut pending = [0u8; 8]; // what the app's socket could not take yet
-        let mut have_pending = false;
+        let mut relay = VolumeRelay::default();
         let mut inrec = [0u8; 8]; // from the app, kept while it is partial
         let mut have_in = 0usize;
         loop {
             let polled_client = client;
             let client_events: c_short =
-                libc::POLLIN | libc::POLLHUP | libc::POLLERR | if have_pending { libc::POLLOUT } else { 0 };
+                libc::POLLIN | libc::POLLHUP | libc::POLLERR | if relay.pending { libc::POLLOUT } else { 0 };
             let mut fds = [
                 libc::pollfd { fd: in_fd, events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: ls, events: libc::POLLIN, revents: 0 },
@@ -1427,18 +1445,9 @@ extern "C" fn volume_main(arg: *mut c_void) -> *mut c_void {
                             libc::close(client);
                         }
                         client = fd;
-                        have_pending = false; // what the last client could not take is not this one's
+                        relay.reconnect();
                         have_in = 0;
                         libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK);
-                        // What iOS has now: a link that comes back must not wait for a change.
-                        if have_last {
-                            libc::send(
-                                client,
-                                last.as_ptr().cast(),
-                                last.len(),
-                                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-                            );
-                        }
                     }
                 }
             }
@@ -1451,33 +1460,7 @@ extern "C" fn volume_main(arg: *mut c_void) -> *mut c_void {
                     continue;
                 }
                 if n == record.len() as isize {
-                    let magic = u32::from_ne_bytes(record[0..4].try_into().unwrap());
-                    if magic == kVolumeMagic {
-                        last = record;
-                        have_last = true;
-                        // Never wait on the app: a record it cannot take now is the app's to miss, not the
-                        // driver's to stall on.
-                        if client >= 0 {
-                            if libc::send(
-                                client,
-                                record.as_ptr().cast(),
-                                record.len(),
-                                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-                            ) < 0
-                            {
-                                let e = errno();
-                                if e == libc::EAGAIN || e == libc::EWOULDBLOCK {
-                                    pending = record; // sent when the socket takes it
-                                    have_pending = true;
-                                } else {
-                                    libc::close(client);
-                                    client = -1;
-                                }
-                            } else {
-                                have_pending = false; // this one is newer than what waited
-                            }
-                        }
-                    }
+                    relay.update(record);
                 }
             }
             if client >= 0 && client == polled_client && (fds[2].revents & libc::POLLIN) != 0 {
@@ -1511,14 +1494,18 @@ extern "C" fn volume_main(arg: *mut c_void) -> *mut c_void {
                     }
                 }
             }
-            if client >= 0
-                && client == polled_client
-                && have_pending
-                && (fds[2].revents & libc::POLLOUT) != 0
-                && libc::send(client, pending.as_ptr().cast(), pending.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL)
-                    >= 0
-            {
-                have_pending = false;
+            if client >= 0 && client == polled_client && relay.pending && (fds[2].revents & libc::POLLOUT) != 0 {
+                if let Some(data) = relay.last {
+                    let sent =
+                        libc::send(client, data.as_ptr().cast(), data.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL);
+                    if sent == data.len() as isize {
+                        relay.pending = false;
+                    } else if sent >= 0 || !matches!(errno(), libc::EAGAIN | libc::EINTR) {
+                        // Never append another record after a partial stream write.
+                        libc::close(client);
+                        client = -1;
+                    }
+                }
             }
             if client >= 0 && client == polled_client && (fds[2].revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
                 libc::close(client); // the client the poll looked at, not one taken since
@@ -2111,6 +2098,29 @@ pub fn changed(shown_by_host: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn volume_relay_coalesces_repeats_and_replays_after_reconnect() {
+        let mut r = VolumeRelay::default();
+        r.update([0; 8]);
+        r.reconnect();
+        assert!(!r.pending);
+        let mut sample = [0; 8];
+        sample[..4].copy_from_slice(&kVolumeMagic.to_ne_bytes());
+        r.update(sample);
+        assert!(r.pending);
+        r.pending = false;
+        for _ in 0..20 {
+            r.update(sample);
+        }
+        assert!(!r.pending);
+        r.reconnect();
+        assert!(r.pending);
+        sample[4..].copy_from_slice(&0.5f32.to_ne_bytes());
+        r.update(sample);
+        r.update(sample);
+        assert!(r.pending);
+        assert_eq!(r.last, Some(sample));
+    }
 
     #[test]
     fn desktop_socket_keeps_relative_deltas_and_flushes_before_disconnect() {

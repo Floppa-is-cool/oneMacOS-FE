@@ -4,8 +4,9 @@
 
 **FE 10 Test still has four reported problems on the SM-X520.** The tablet had no internet in macOS, Bluetooth pairing was unavailable, finger touch failed and the desktop lagged. The S Pen worked and One UI returned in place. See the [tablet results and next steps](HANDOVER.md) and [FE 10 prerelease](https://github.com/Floppa-is-cool/oneMacOS-FE/releases/tag/v0.1.125-fe10).
 
-## FE 7 baseline and recovery
+The source on `main` now includes the [FE 10 Android controller](fe/android), runtime and guest preparation changes. See the [FE 10 build and recovery guide](fe/FE10.md) for the trial package. The instructions below cover the separate FE 7 app.
 
+## FE 7 baseline and recovery
 [Download the FE 7 APK](https://github.com/Floppa-is-cool/oneMacOS-FE/raw/10fdeec95ebe465fd813c0fdaebe7589e1188e6c/OneMacOS-FE-7.apk) · [Release and checksums](https://github.com/Floppa-is-cool/oneMacOS-FE/releases/tag/v0.1.125-fe7) · [Test and recovery guide](fe/HARDWARE.md)
 
 FE 7 restores the storage device parent that macOS uses to discover disks. The [disk discovery tests](fe/DISK-DISCOVERY.md) explain the likely connection to the filecoordinationd crash. The FE 7 session recorded both finger and S Pen frames. Later builds have different input results.

@@ -471,6 +471,15 @@ impl Touch {
                 return self.frame(scan_ns(e));
             }
             _ if self.dropping => {}
+            (EV_KEY, BTN_TOUCH)
+                if e.value == 0
+                    && matches!(self.mode, TouchWireMode::TouchMouse { .. })
+                    && self.protocol == MtProtocol::B =>
+            {
+                for slot in &mut self.slots {
+                    slot.id = -1;
+                }
+            }
             (EV_SYN, SYN_MT_REPORT) if self.protocol == MtProtocol::A => {
                 let c = std::mem::take(&mut self.contact);
                 // An empty SYN_MT_REPORT is a frame with no contact at all.
@@ -833,7 +842,8 @@ fn resync(fd: RawFd) -> Option<[(i32, i32, i32); SLOTS]> {
     let xs = evdev::mt_slots(fd, ABS_MT_POSITION_X)?;
     let ys = evdev::mt_slots(fd, ABS_MT_POSITION_Y)?;
     let mut out = [(-1, 0, 0); SLOTS];
-    for i in 0..SLOTS {
+    let count = evdev::abs(fd, ABS_MT_SLOT)?.maximum.saturating_add(1).clamp(0, SLOTS as i32) as usize;
+    for i in 0..count {
         out[i] = (ids[i], xs[i], ys[i]);
     }
     Some(out)
@@ -1034,7 +1044,17 @@ fn open_devices(policy: WakePolicy, rim: Option<Rim>) -> Vec<Device> {
                 wire_mode,
                 idc_orientation_line(&dev.name)
             );
-            Some(Touch::with_mode(ax, ay, rim, wire_mode).with_protocol(dev.protocol).following_live())
+            let mut t = Touch::with_mode(ax, ay, rim, wire_mode).with_protocol(dev.protocol).following_live();
+            if dev.protocol == MtProtocol::B && matches!(wire_mode, TouchWireMode::TouchMouse { .. }) {
+                // Linux omits a slot selection and coordinates that have not changed since Android.
+                t.cur = evdev::abs(raw, ABS_MT_SLOT).map_or(0, |a| a.value.clamp(0, SLOTS as i32 - 1) as usize);
+                if let Some(current) = resync(raw) {
+                    for (s, (_, x, y)) in t.slots.iter_mut().zip(current) {
+                        (s.x, s.y) = (x, y);
+                    }
+                }
+            }
+            Some(t)
         } else {
             logi!("ikernel: input {} \"{}\" keys, not grabbed", dev.path, dev.name);
             None
@@ -1055,7 +1075,7 @@ impl Reader {
     /// Starts the reader; None when no device was found or no thread could be made.
     pub fn start(
         panel: Arc<Panel>,
-        on_power_key: Box<dyn Fn() + Send + Sync>,
+        on_power_key: Box<dyn Fn(bool) + Send + Sync>,
         boost: Option<Arc<KgslBoost>>,
         policy: WakePolicy,
         rim: Option<Rim>,
@@ -1303,11 +1323,31 @@ fn rebuild_pollfds(devices: &[Device], stop: RawFd, fds: &mut Vec<libc::pollfd>)
     fds.push(libc::pollfd { fd: stop, events: libc::POLLIN, revents: 0 });
 }
 
+#[derive(Default)]
+struct DisplayKey(Option<(RawFd, i64)>);
+
+impl DisplayKey {
+    fn press(&mut self, fd: RawFd, code: u16, value: i32, now: i64) -> bool {
+        match (code, value) {
+            (KEY_POWER, 1) => {
+                self.0.get_or_insert((fd, now));
+            }
+            (KEY_POWER, 0) if self.0.is_some_and(|(who, _)| who == fd) => {
+                let (_, start) = self.0.take().unwrap();
+                return (0..=800_000_000).contains(&now.saturating_sub(start));
+            }
+            (KEY_VOLUMEUP | KEY_VOLUMEDOWN, 1) => self.0 = None,
+            _ => {}
+        }
+        false
+    }
+}
+
 fn read_main(
     mut devices: Vec<Device>,
     stop: RawFd,
     panel: Arc<Panel>,
-    on_power_key: Box<dyn Fn() + Send + Sync>,
+    on_power_key: Box<dyn Fn(bool) + Send + Sync>,
     boost: Option<Arc<KgslBoost>>,
     policy: WakePolicy,
 ) {
@@ -1317,6 +1357,8 @@ fn read_main(
     // Once per session: the first touch frame iOS was sent (a report without it: no contact reached xnuhost).
     let mut first_contact = true;
     let mut first_touch = true;
+    let direct_mouse = matches!(active_wire_mode(), TouchWireMode::TouchMouse { .. });
+    let mut key = DisplayKey::default();
     let mut events = [InputEvent::default(); 64];
     let mut fds = Vec::with_capacity(devices.len() + 1);
     rebuild_pollfds(&devices, stop, &mut fds);
@@ -1349,6 +1391,20 @@ fn read_main(
             let raw = d.fd.as_raw_fd();
             while let Some(n) = evdev::read(raw, &mut events) {
                 for e in &events[..n] {
+                    if direct_mouse && e.kind == EV_KEY {
+                        if e.code == BTN_TOUCH {
+                            if let Some(t) = d.touch.as_mut() {
+                                t.event(e, &mut || None);
+                            }
+                            continue;
+                        }
+                        if key.press(raw, e.code, e.value, xh_core::time::monotonic_ns() as i64) {
+                            on_power_key(true);
+                        }
+                        if e.code == KEY_POWER {
+                            continue;
+                        }
+                    }
                     let raw_tap = e.kind != EV_KEY;
                     if raw_tap {
                         let Some(t) = d.touch.as_mut() else { continue };
@@ -1399,7 +1455,7 @@ fn read_main(
                         now_ns,
                         display_on,
                         |bytes| panel.send(bytes),
-                        &on_power_key,
+                        &|| on_power_key(false),
                         boost.as_deref(),
                     );
                     if action.is_dt2w {
@@ -2067,6 +2123,36 @@ pub(crate) mod tests {
         assert!(!accept_touch_device("sec_e-pen", false, false, true));
         assert!(!accept_touch_device("sec_e-pen", false, false, false));
         assert!(!native_wake_source(true, false, "sec_e-pen", &keys));
+    }
+
+    #[test]
+    fn x520_display_key_requires_short_matching_release() {
+        let mut key = DisplayKey::default();
+        assert!(!key.press(1, KEY_POWER, 1, 0));
+        assert!(!key.press(2, KEY_POWER, 0, 40));
+        assert!(key.press(1, KEY_POWER, 0, 150_000_000));
+        assert!(!key.press(1, KEY_POWER, 0, 200_000_000));
+        key.press(1, KEY_POWER, 1, 0);
+        key.press(1, KEY_POWER, 2, 900_000_000);
+        assert!(!key.press(1, KEY_POWER, 0, 950_000_000));
+        key.press(1, KEY_POWER, 1, 0);
+        key.press(2, KEY_VOLUMEDOWN, 1, 100);
+        assert!(!key.press(1, KEY_POWER, 0, 500));
+    }
+
+    #[test]
+    fn x520_lost_tracking_lift_cannot_block_a_new_finger() {
+        let axis = Axis { min: 0, max: 1000 };
+        let mut t = Touch::with_mode(axis, axis, None, TouchWireMode::TouchMouse { rotate_deg: 90 });
+        let mut none = || None;
+        for slot in [4, 1] {
+            t.event(&ev(EV_ABS, ABS_MT_SLOT, slot), &mut none);
+            t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, slot + 1), &mut none);
+            assert!(!t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none).is_empty());
+            t.event(&ev(EV_KEY, BTN_TOUCH, 0), &mut none);
+            let up = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+            assert!(matches!(up[1], wire::ClientMsg::Pointer { buttons: 0, .. }));
+        }
     }
 
     #[test]

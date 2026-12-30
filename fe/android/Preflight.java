@@ -8,6 +8,8 @@ import android.content.ClipboardManager;
 import android.content.pm.FeatureInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Typeface;
+import android.hardware.biometrics.BiometricManager;
+import android.hardware.biometrics.BiometricPrompt;
 import android.graphics.drawable.GradientDrawable;
 import android.os.*;
 import android.view.*;
@@ -20,11 +22,11 @@ public final class Preflight extends Activity {
     private static final int BLUE = 0xff9ec4ff, INK = 0xff10131a, WHITE = 0xfff4f6fb, CARD = 0xff20242c,
                              DIM = 0xffb5bdcc, AMBER = 0xffffce89;
     private static final AtomicBoolean ACTIVE = new AtomicBoolean();
-    private enum Step { SETUP, PREPARE, CHECK, BOOT, LOGS, REMOVE }
+    private enum Step { SETUP, PREPARE, CHECK, BOOT, LOGS, RESTORE, REMOVE }
     private Step next = Step.SETUP;
     private boolean eligible;
     private TextView title, detail, note, log, space;
-    private Button primary, logs, remove;
+    private Button primary, logs, restore, remove;
     private ProgressBar progress;
     private String device;
     private final StringBuilder history = new StringBuilder();
@@ -98,15 +100,15 @@ public final class Preflight extends Activity {
             return i;
         });
         setContentView(scroll);
-        text(body, "OneMacOS-FE", 34, WHITE).setTypeface(Typeface.DEFAULT_BOLD);
+        text(body, "OneMacOS FE 10 Test", 34, WHITE).setTypeface(Typeface.DEFAULT_BOLD);
         text(body, "Experimental   •   " + device, 14, DIM);
         LinearLayout guest = panel(body);
         text(guest, "macOS 27.2.1", 26, WHITE).setTypeface(Typeface.DEFAULT_BOLD);
         text(guest, "26B131   /   Native ARM64 iKernel   /   Samsung Vulkan", 15, BLUE);
         space = text(guest, "", 14, DIM);
         text(guest,
-            "The runtime is included. macOS downloads from Apple over Wi-Fi. Keep the app open and allow "
-                + "temporary root when asked.",
+            "Keep FE 7 installed. Setup updates the shared runtime and reuses your prepared guest. "
+                + "Use only one controller at a time. Restore the FE 7 runtime here before going back.",
             15, DIM);
         LinearLayout setup = panel(body);
         title = text(setup, "", 20, WHITE);
@@ -144,8 +146,14 @@ public final class Preflight extends Activity {
             if (i != null && (i.isExternal() || i.supportsSource(InputDevice.SOURCE_TOUCHSCREEN)))
                 append(i.getName());
         }
+        restore = button(body, "Restore FE 7 runtime", CARD, BLUE, () ->
+            new AlertDialog.Builder(this).setTitle("Restore FE 7 runtime?")
+                .setMessage("This replaces the runtime and keeps your guest, downloads and logs. "
+                    + "Wait for confirmation before opening the original FE 7 app.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Restore", (dlg, i) -> start(Step.RESTORE)).show());
         remove = button(body, "Remove FE runtime and guest", CARD, AMBER, () -> confirm(Step.REMOVE));
-        text(body, "Built on OneiOS, OneOS and iDroid   ·   FE 7", 13, DIM);
+        text(body, "Built on OneiOS, OneOS and iDroid   ·   FE 10 Test", 13, DIM);
         show("Check finger touch in One UI first. Desktop services and apps may still crash.");
     }
     private void append(String line) {
@@ -165,6 +173,7 @@ public final class Preflight extends Activity {
         progress.setVisibility(View.GONE);
         primary.setEnabled(eligible);
         logs.setEnabled(eligible);
+        restore.setEnabled(eligible);
         remove.setEnabled(eligible);
         note.setText(status);
         if (!eligible) {
@@ -221,6 +230,12 @@ public final class Preflight extends Activity {
         Button finger = button(checks, "Tap here with a finger to test touch", BLUE, INK, () -> {});
         finger.setVisibility(boot ? View.VISIBLE : View.GONE);
         checks.addView(ack);
+        CheckBox verify = new CheckBox(this);
+        if (boot && getSystemService(BiometricManager.class).canAuthenticate(
+                BiometricManager.Authenticators.BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS) {
+            verify.setText("Confirm this switch with One UI biometrics");
+            checks.addView(verify);
+        }
         // A new physical finger tap is required for each switch. Pen and mouse
         // remain available for recovery, reports and all non-takeover actions.
         boolean[] touchPassed = { !boot };
@@ -228,16 +243,16 @@ public final class Preflight extends Activity {
             new AlertDialog.Builder(this)
                 .setTitle(boot ? "Stop One UI and switch?" : "Delete this FE installation?")
                 .setMessage(boot ? "FE 5 caused a reported loss of finger touch in One UI until restart. "
-                            + "FE 7 is unverified. Hold both volume keys for 3 seconds to return. "
+                            + "Side turns the backlight off or on without locking. Use the Mac menu to lock. Hold both volume keys for 3 seconds to return. "
                             + "If frozen, hold Side and Volume Down for at least 7 seconds."
                                  : "This permanently deletes the FE runtime, macOS installation, guest data, "
                             + "downloads and logs. Only continue after returning to One UI.")
                 .setView(checks)
                 .setNegativeButton("Cancel", null)
-                .setPositiveButton(boot ? "Start takeover" : "Delete FE data",
+                .setPositiveButton(boot ? "Continue" : "Delete FE data",
                     (dlg, i) -> {
                         if (touchPassed[0] && ack.isChecked() && (!boot || next == Step.BOOT))
-                            start(action);
+                            if (boot) approveSession(verify.isChecked()); else start(action);
                     })
                 .create();
         d.show();
@@ -255,7 +270,100 @@ public final class Preflight extends Activity {
         ack.setOnCheckedChangeListener(
             (v, checked) -> d.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(checked && touchPassed[0]));
     }
+    private CancellationSignal biometric;
+    private void approveSession(boolean verify) {
+        if (!verify) {
+            sessionNetwork();
+            return;
+        }
+        CancellationSignal auth = new CancellationSignal();
+        biometric = auth;
+        new BiometricPrompt.Builder(this)
+            .setTitle("Approve this macOS session")
+            .setSubtitle("One UI verifies you before switching. macOS unlock is separate.")
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .setNegativeButton("Cancel", getMainExecutor(), (dlg, which) -> auth.cancel())
+            .build().authenticate(auth, getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
+                @Override public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+                    if (biometric != auth || auth.isCanceled() || isFinishing() || isDestroyed() || next != Step.BOOT)
+                        return;
+                    biometric = null;
+                    sessionNetwork();
+                }
+                @Override public void onAuthenticationError(int code, CharSequence error) {
+                    if (biometric == auth) {
+                        biometric = null;
+                        note.setText("Switch cancelled. " + error);
+                    }
+                }
+            });
+    }
+    @Override protected void onStop() {
+        if (biometric != null) {
+            biometric.cancel();
+            biometric = null;
+        }
+        super.onStop();
+    }
+
+    // Credentials never enter saved instance state, command arguments or the report.
+    private void sessionNetwork() {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(24), dp(12), dp(24), dp(8));
+        EditText name = new EditText(this);
+        EditText key = new EditText(this);
+        name.setHint("Network name (SSID)");
+        key.setHint("Wi-Fi password");
+        key.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+            | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        for (EditText field : new EditText[]{name, key}) {
+            field.setSingleLine(true);
+            field.setSaveEnabled(false);
+            field.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+            field.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+            form.addView(field);
+        }
+        AlertDialog d = new AlertDialog.Builder(this).setTitle("Wi-Fi for this session")
+            .setMessage("One UI disconnects during takeover. Enter a personal network for one join attempt, or continue offline. FE does not save the password.")
+            .setView(form).setNegativeButton("Cancel", null)
+            .setNeutralButton("Start offline", (dlg, i) -> start(Step.BOOT))
+            .setPositiveButton("Join and start", null).create();
+        d.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        d.setOnDismissListener(ignored -> { key.getText().clear(); name.getText().clear(); });
+        d.show();
+        d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            byte[] ssid = name.getText().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            java.nio.ByteBuffer secret = java.nio.charset.StandardCharsets.UTF_8.encode(
+                java.nio.CharBuffer.wrap(key.getText()));
+            try {
+                if (ssid.length < 1 || ssid.length > 32) {
+                    name.setError("Use 1 to 32 bytes");
+                    return;
+                }
+                if (secret.remaining() < 8 || secret.remaining() > 63) {
+                    key.setError("Use an 8 to 63 byte personal Wi-Fi password");
+                    return;
+                }
+                byte[] packet = new byte[106];
+                packet[0] = (byte)ssid.length;
+                System.arraycopy(ssid, 0, packet, 1, ssid.length);
+                packet[39] = 1;
+                packet[40] = (byte)secret.remaining();
+                secret.get(packet, 41, secret.remaining());
+                packet[105] = 1;
+                d.dismiss();
+                start(Step.BOOT, packet);
+            } finally {
+                secret.clear();
+                while (secret.hasRemaining()) secret.put((byte)0);
+            }
+        });
+    }
     private void start(Step action) {
+        start(action, new byte[106]);
+    }
+    private void start(Step action, byte[] request) {
         if (!eligible || !ACTIVE.compareAndSet(false, true))
             return;
         // Repeated reads of one session replace the previous copy. Keep preflight evidence.
@@ -268,6 +376,7 @@ public final class Preflight extends Activity {
         }
         primary.setEnabled(false);
         logs.setEnabled(false);
+        restore.setEnabled(false);
         remove.setEnabled(false);
         progress.setVisibility(View.VISIBLE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -276,7 +385,7 @@ public final class Preflight extends Activity {
         new Thread(() -> {
             Step after = current;
             String message;
-            try (Stage s = new Stage(getApplicationInfo().sourceDir, line -> runOnUiThread(() -> {
+            try (Stage s = new Stage(getApplicationInfo().sourceDir, action == Step.RESTORE, line -> runOnUiThread(() -> {
                 append(line);
                 note.setText(line.replace("@@STEP ", "").replace("@@OK receive runtime ", "Installing "));
             }))) {
@@ -301,13 +410,18 @@ public final class Preflight extends Activity {
                         message = "Preflight passed. Check input and app windows before continued use.";
                         break;
                     case BOOT:
-                        s.switchAfterConfirmation();
+                        s.switchAfterConfirmation(getPackageManager().getPackageInfo(getPackageName(), 0).getLongVersionCode(), request);
                         after = Step.SETUP;
                         message = "Switch requested. If Android stays active, read the session logs.";
                         break;
                     case LOGS:
                         s.logs();
                         message = "Review the session report before sharing.";
+                        break;
+                    case RESTORE:
+                        s.install();
+                        after = Step.SETUP;
+                        message = "FE 7 runtime restored. Open the original FE 7 app.";
                         break;
                     case REMOVE:
                         s.removeAfterConfirmation();
@@ -318,9 +432,13 @@ public final class Preflight extends Activity {
                         throw new IllegalStateException();
                 }
             } catch (Exception ex) {
+                if (action == Step.RESTORE)
+                    after = Step.SETUP;
                 if (action == Step.BOOT)
                     after = Step.CHECK;
                 message = ex.toString();
+            } finally {
+                java.util.Arrays.fill(request, (byte)0);
             }
             Step result = after;
             String status = message;
