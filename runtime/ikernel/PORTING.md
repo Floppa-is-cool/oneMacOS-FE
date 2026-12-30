@@ -346,7 +346,9 @@ A lookup never follows links. Dot components, trailing slashes, failures and
 descriptor or fork contention fall back to the guest walker. Directory changes
 reuse the resulting stat where available. Host tests cover replacement by a
 guest-absolute symlink, current directory checks and the fork and dup gates.
-Android linked. The option stays off by default.
+On Android, a Mac guest also enables this automatically if the host has no
+seccomp filter and the startup openat2 probe succeeds. Filtered launches
+skip the probe and keep the ordinary walker by default.
 
 ## Guest platform categories
 

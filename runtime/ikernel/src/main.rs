@@ -695,6 +695,24 @@ mod main_cpp {
             // Determine System-volume seal policy once from the host-selected guest root and preserve it across all
             // guest fork/exec calls (never derived from guest Mach-O metadata).
             darwin::g_macos_ssv.store(identity::mac(), Ordering::Relaxed);
+            // Probe before installing our guest syscall filter. Never probe a
+            // syscall that might trigger SIGSYS under a host seccomp policy.
+            #[cfg(target_os = "android")]
+            if identity::mac() && libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) == 0 {
+                let how = [(libc::O_PATH | libc::O_CLOEXEC) as u64, 0, 4]; // RESOLVE_NO_SYMLINKS
+                let fd = libc::syscall(
+                    libc::SYS_openat2,
+                    libc::AT_FDCWD,
+                    c"/".as_ptr(),
+                    how.as_ptr(),
+                    core::mem::size_of_val(&how),
+                );
+                if fd >= 0 {
+                    libc::close(fd as c_int);
+                    path::DIRECT_LOOKUP.store(true, Ordering::Relaxed);
+                    logf!("ikernel: Mac direct file lookup enabled");
+                }
+            }
             if !fold_volume.is_null() && !crate::bsd_fs::casefold::configure(cstr(fold_volume)) {
                 logf!("ikernel: --casefold-volume requires a casefold directory under /Users/darwin/");
                 usage();

@@ -575,7 +575,8 @@ case sensitivity. See [Mac casefold volumes](../runtime/ikernel/PORTING.md#mac-c
 On hosts known to permit `openat2`, `ikernel --root DIR --direct-lookup /guest/program`
 allows [symlink-free direct lookup](../runtime/ikernel/PORTING.md#optional-direct-mac-lookup)
 for a Mac guest's writable trees. Omit this flag under older Android syscall
-filters. It is off by default. Directory handles on sealed macOS System already
+filters. An unfiltered Android Mac launch checks for openat2 support and
+enables this automatically on success. Directory handles on sealed macOS System already
 reuse their canonical names for bulk listings and directory changes.
 
 `oneios-tool build ikernel [TARGET...]` builds the native iOS runtime artifacts into one output folder (default
