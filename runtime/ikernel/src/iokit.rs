@@ -1385,6 +1385,22 @@ fn add_virtual_services_for(is_mac: bool) {
     hid.chain = chain(&[b"IOHIDResource", b"IOService", b"IORegistryEntry", b"OSObject"]);
     publish(hid, platform);
 
+    // Expose the HCI transport only while the host bridge is present. No
+    // hardcoded iPhone chipset or firmware identity on a Mac.
+    if is_mac && crate::bt::is_available() {
+        for n in mac_bt_services() {
+            if !g_nodes().iter().any(|existing| existing.cls == n.cls) {
+                publish(n, platform);
+            }
+        }
+    }
+
+    // Older prepared Mac roots omitted the power source. Attach the same
+    // live gauge used by the battery socket without rewriting the guest.
+    if is_mac && !g_nodes().iter().any(|n| conforms(n, b"IOPMPowerSource")) {
+        publish(mac_battery(), platform);
+    }
+
     if is_mac && !g_nodes().iter().any(|n| n.cls == b"IOBlockStorageDriver") {
         let mut disk = Node::default();
         disk.name = b"IOBlockStorageDriver".to_vec();
@@ -1461,6 +1477,34 @@ fn add_virtual_services_for(is_mac: bool) {
     publish(n, gpu_parent);
 }
 
+fn mac_wlan_tree(nodes: &mut Vec<Node>, root: c_int, mac: &[u8; 6]) {
+    if root < 0 || root as usize >= nodes.len() || nodes.iter().any(|n| n.planes & 2 != 0 && n.name == b"wlan") {
+        return;
+    }
+    let Some(id) = nodes.iter().map(|n| n.id).max().and_then(|v| v.checked_add(1)) else { return };
+    let idx = nodes.len() as c_int;
+    nodes.push(Node {
+        id,
+        parent: root,
+        planes: 2,
+        name: b"wlan".to_vec(),
+        cls: b"IOPlatformDevice".to_vec(),
+        chain: chain(&[b"IOPlatformDevice", b"IOService", b"IORegistryEntry", b"OSObject"]),
+        props: Value {
+            t: T::kDict,
+            dict: kvs(vec![
+                (b"name", vbytes(b"wlan\0")),
+                (b"compatible", vbytes(b"wlan\0")),
+                (b"device_type", vbytes(b"network\0")),
+                (b"mac-address-wifi0", vbytes(mac)),
+            ]),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    nodes[root as usize].children.push(idx);
+}
+
 // The network stack's service, as XNU publishes it at boot. configd's InterfaceNamer waits
 // for it before it publishes State:/Plugin/InterfaceNamer; without it, only after its
 // stack timeout (300 s), and SCNetworkInterfaceCopyAll (Settings, ...) waits that long for
@@ -1468,6 +1512,12 @@ fn add_virtual_services_for(is_mac: bool) {
 // Added here rather than by fwprep so that a root prepared before has it too. Attached to
 // IOResources, its provider (IONetworkingFamily matches it there).
 fn add_network_stack() {
+    let mac = identity::mac();
+    if mac {
+        let root = reg().g_dt_root;
+        let address = crate::bsd_if::en0_mac();
+        mac_wlan_tree(building_nodes(), root, &address);
+    }
     let mut resources: c_int = -1;
     let mut platform: c_int = -1;
     let mut have_stack = false;
@@ -1477,7 +1527,7 @@ fn add_network_stack() {
         if n.cls == b"IONetworkStack" {
             have_stack = true;
         }
-        if n.cls == b"IONetworkInterface" {
+        if n.cls == b"IONetworkInterface" || (mac && n.cls == b"IO80211Interface" && n.name == b"en0") {
             have_iface = true;
         }
         if resources < 0 && n.cls == b"IOResources" {
@@ -1528,6 +1578,11 @@ fn add_network_stack() {
             (b"built-in", vflag(true)),
             (b"network-interface-unit-en", vbytes(&0u32.to_le_bytes())),
         ]);
+        if mac {
+            bus.cls = b"AppleARMIODevice".to_vec();
+            bus.chain.insert(0, bus.cls.clone());
+            set_prop(&mut bus.props, b"IOClass", vstr(&bus.cls));
+        }
         bus.parent = platform;
         building_nodes()[platform as usize].children.push(bus_idx);
         building_nodes().push(bus);
@@ -1594,6 +1649,14 @@ fn add_network_stack() {
             (b"IOMACAddress", vbytes(&en0_mac)),
         ]);
         iface.parent = ctl_idx;
+        if mac {
+            // macOS uses 32-bit interface numbers and airportd for CoreWLAN.
+            for name in [b"IOInterfaceUnit".as_slice(), b"IOInterfaceType", b"IOInterfaceSubType"] {
+                if let Some(value) = find_mut(&mut iface.props, name) {
+                    value.bits = 32;
+                }
+            }
+        }
         building_nodes()[ctl_idx as usize].children.push(if_idx);
         building_nodes().push(iface);
     }
@@ -2940,6 +3003,18 @@ fn add_stylus() {
     );
 }
 
+fn mac_bt_services() -> [Node; 2] {
+    [b"AppleBluetoothModule".as_slice(), b"AppleConvergedIPCOLYBTControl"].map(|cls| {
+        let mut classes = chain(&[cls, b"IOService", b"IORegistryEntry", b"OSObject"]);
+        if cls == b"AppleConvergedIPCOLYBTControl" {
+            classes.insert(1, b"AppleConvergedIPCControl".to_vec());
+        }
+        let mut props = Value { t: T::kDict, ..Default::default() };
+        set_prop(&mut props, b"IOClass", vstr(cls));
+        Node { name: cls.to_vec(), cls: cls.to_vec(), chain: classes, props, ..Default::default() }
+    })
+}
+
 fn add_bluetooth() {
     if !crate::bt::is_available() {
         return;
@@ -2987,7 +3062,50 @@ fn add_bluetooth() {
     building_nodes().push(n);
 }
 
-// One of the battery's properties a reading changes: registry.go makes every one.
+fn mac_battery() -> Node {
+    let mut props = Value { t: T::kDict, ..Default::default() };
+    set_prop(&mut props, b"IOClass", vstr(b"AppleSmartBattery"));
+    set_prop(&mut props, b"IOUserClientClass", vstr(b"AppleSmartBatteryManagerUserClient"));
+    set_prop(&mut props, b"MaxCapacity", make_num(100, 64));
+    for key in [
+        "BatteryInstalled",
+        "ExternalConnected",
+        "AppleRawExternalConnected",
+        "ExternalChargeCapable",
+        "IsCharging",
+        "FullyCharged",
+        "AtCriticalLevel",
+    ] {
+        set_prop(&mut props, key.as_bytes(), vflag(false));
+    }
+    let mut data = Value { t: T::kDict, ..Default::default() };
+    for key in [
+        "DesignCapacity",
+        "NominalChargeCapacity",
+        "AppleRawMaxCapacity",
+        "AppleRawCurrentCapacity",
+        "Voltage",
+        "CycleCount",
+    ] {
+        set_prop(&mut props, key.as_bytes(), make_num(0, 64));
+        set_prop(&mut data, key.as_bytes(), make_num(0, 64));
+    }
+    for key in ["CurrentCapacity", "Amperage", "InstantAmperage", "Temperature"] {
+        set_prop(&mut props, key.as_bytes(), make_num(0, 64));
+    }
+    set_prop(&mut data, b"FullAvailableCapacity", make_num(0, 64));
+    set_prop(&mut data, b"StateOfCharge", make_num(0, 64));
+    set_prop(&mut props, b"BatteryData", data);
+    Node {
+        name: b"AppleSmartBattery".to_vec(),
+        cls: b"AppleSmartBattery".to_vec(),
+        chain: chain(&[b"AppleSmartBattery", b"IOPMPowerSource", b"IOService", b"IORegistryEntry", b"OSObject"]),
+        props,
+        ..Default::default()
+    }
+}
+
+// One of the battery's properties a reading changes.
 fn battery_prop<'a>(dict: &'a mut Value, key: &CStr) -> &'a mut Value {
     match dict.dict.iter_mut().find(|kv| kv.0 == key.to_bytes()) {
         Some(kv) => &mut kv.1,
@@ -3002,6 +3120,10 @@ fn read_battery(props: &mut Value) {
     if !battery::current(&mut r, &mut full) {
         return;
     }
+    apply_battery_report(props, &r, full);
+}
+
+fn apply_battery_report(props: &mut Value, r: &battery::Report, mut full: i64) {
     fn flag(props: &mut Value, key: &CStr, b: bool) {
         battery_prop(props, key).b = b;
     }
@@ -12518,6 +12640,44 @@ mod tests {
     }
 
     #[test]
+    fn macos_radio_tree_and_live_charge() {
+        let bt = mac_bt_services();
+        assert!(conforms(&bt[0], b"AppleBluetoothModule"));
+        assert!(conforms(&bt[1], b"AppleConvergedIPCControl"));
+        let mut nodes = vec![Node { id: 11, planes: 2, ..Default::default() }];
+        let addr = [2, 3, 4, 5, 6, 7];
+        mac_wlan_tree(&mut nodes, 0, &addr);
+        mac_wlan_tree(&mut nodes, 0, &addr);
+        assert_eq!(nodes[0].children, [1]);
+        assert_eq!(nodes[1].id, 12);
+        assert_eq!(nodes[1].props.get(b"mac-address-wifi0").unwrap().s, addr);
+        let mut b = mac_battery();
+        assert!(conforms(&b, b"IOPMPowerSource"));
+        let mut r = battery::Report {
+            percent: 62,
+            status: battery::kStatusCharging,
+            present: 1,
+            plugged: 1,
+            cycles: 12,
+            temperature: 266,
+            voltage: 4090,
+            charge: -1,
+            ..Default::default()
+        };
+        apply_battery_report(&mut b.props, &r, 8000);
+        assert_eq!(num_of(&b.props, b"CurrentCapacity"), 62);
+        assert_eq!(num_of(&b.props, b"AppleRawCurrentCapacity"), 4960);
+        assert!(b.props.get(b"IsCharging").unwrap().b);
+        r.status = 3;
+        r.plugged = 0;
+        r.percent = 61;
+        apply_battery_report(&mut b.props, &r, 8000);
+        assert!(!b.props.get(b"IsCharging").unwrap().b);
+        assert!(!b.props.get(b"ExternalConnected").unwrap().b);
+        assert_eq!(num_of(b.props.get(b"BatteryData").unwrap(), b"StateOfCharge"), 61);
+    }
+
+    #[test]
     fn macos_block_storage_driver_exposes_recorded_io_statistics() {
         let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
         let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -12539,11 +12699,13 @@ mod tests {
         // iOS does not publish IOBlockStorageDriver.
         building_registry().g_nodes = vec![platform.clone()];
         add_virtual_services_for(false);
+        assert!(!g_nodes().iter().any(|n| conforms(n, b"IOPMPowerSource")));
         assert!(!g_nodes().iter().any(|n| n.cls == b"IOBlockStorageDriver"));
 
         // macOS publishes IOBlockStorageDriver and reports live counters via node_properties.
         building_registry().g_nodes = vec![platform];
         add_virtual_services_for(true);
+        assert_eq!(g_nodes().iter().filter(|n| conforms(n, b"IOPMPowerSource")).count(), 1);
         let driver = g_nodes().iter().position(|n| n.cls == b"IOBlockStorageDriver").expect("IOBlockStorageDriver");
         record_io(false, 4096);
         record_io(false, 8192);
