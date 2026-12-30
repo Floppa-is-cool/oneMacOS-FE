@@ -4,9 +4,9 @@
 
 [Download the FE 7 APK](https://github.com/Floppa-is-cool/oneMacOS-FE/raw/10fdeec95ebe465fd813c0fdaebe7589e1188e6c/OneMacOS-FE-7.apk) · [Release and checksums](https://github.com/Floppa-is-cool/oneMacOS-FE/releases/tag/v0.1.125-fe7) · [Test and recovery guide](fe/HARDWARE.md)
 
-FE 7 restores the storage device parent that macOS uses to discover disks. The [disk discovery tests](fe/DISK-DISCOVERY.md) explain the likely connection to the filecoordinationd crash. The desktop and app windows still need verification on the SM-X520.
+FE 7 restores the storage device parent that macOS uses to discover disks. The [disk discovery tests](fe/DISK-DISCOVERY.md) explain the likely connection to the filecoordinationd crash. The owner confirms that finger touch and S Pen now work on the SM-X520. **[Next Codex task — fix app crashes and missing windows](HANDOVER.md).**
 
-**FE 5 safety notice** — One owner lost finger touch in One UI after returning. Restarting restored it. Stop using FE 5 for takeover. FE 7 leaves the touch and pen power controls alone and uses the inverse rotation for pointer input. It has only been host-tested. Guest crashes and the black desktop remain under investigation.
+**FE 5 safety notice** — One owner lost finger touch in One UI after returning. Restarting restored it. Stop using FE 5 for takeover. FE 7 leaves the touch and pen power controls alone and uses the inverse rotation for pointer input. The latest input report did not specify the build. Guest crashes and the black desktop remain under investigation.
 
 **Updating from FE 2 through 6?** Confirm that finger touch works in One UI. Install FE 7 over the existing app and tap **Set up and check GPU**. This updates the runtime in place. Tap **Read session logs** before any further switch to look up previous crash addresses with the installed guest files. Keep your guest data and downloads by leaving the removal option alone.
 
