@@ -2,11 +2,15 @@
 
 **Experimental macOS 27.2.1 on the Galaxy Tab S10 FE Wi-Fi (SM-X520).** The APK handles setup, graphics checks, Apple downloads and a manually confirmed takeover on the tablet. No computer or ADB is needed. You must already have temporary root and a compatible root manager.
 
+**FE 10 Test still has four reported problems on the SM-X520.** The tablet had no internet in macOS, Bluetooth pairing was unavailable, finger touch failed and the desktop lagged. The S Pen worked and One UI returned in place. See the [tablet results and next steps](HANDOVER.md) and [FE 10 prerelease](https://github.com/Floppa-is-cool/oneMacOS-FE/releases/tag/v0.1.125-fe10).
+
+## FE 7 baseline and recovery
+
 [Download the FE 7 APK](https://github.com/Floppa-is-cool/oneMacOS-FE/raw/10fdeec95ebe465fd813c0fdaebe7589e1188e6c/OneMacOS-FE-7.apk) · [Release and checksums](https://github.com/Floppa-is-cool/oneMacOS-FE/releases/tag/v0.1.125-fe7) · [Test and recovery guide](fe/HARDWARE.md)
 
-FE 7 restores the storage device parent that macOS uses to discover disks. The [disk discovery tests](fe/DISK-DISCOVERY.md) explain the likely connection to the filecoordinationd crash. The owner confirms that finger touch and S Pen now work on the SM-X520. **[Next Codex task — fix app crashes and missing windows](HANDOVER.md).**
+FE 7 restores the storage device parent that macOS uses to discover disks. The [disk discovery tests](fe/DISK-DISCOVERY.md) explain the likely connection to the filecoordinationd crash. The FE 7 session recorded both finger and S Pen frames. Later builds have different input results.
 
-**FE 5 safety notice** — One owner lost finger touch in One UI after returning. Restarting restored it. Stop using FE 5 for takeover. FE 7 leaves the touch and pen power controls alone and uses the inverse rotation for pointer input. The latest input report did not specify the build. Guest crashes and the black desktop remain under investigation.
+**FE 5 safety notice** — One owner lost finger touch in One UI after returning. Restarting restored it. Stop using FE 5 for takeover. FE 7 leaves the touch and pen power controls alone and uses the inverse rotation for pointer input. The FE 7 desktop and app issues are documented in the [historical investigation](HANDOVER.md#historical-fe-7-app-launch-investigation).
 
 **Updating from FE 2 through 6?** Confirm that finger touch works in One UI. Install FE 7 over the existing app and tap **Set up and check GPU**. This updates the runtime in place. Tap **Read session logs** before any further switch to look up previous crash addresses with the installed guest files. Keep your guest data and downloads by leaving the removal option alone.
 
