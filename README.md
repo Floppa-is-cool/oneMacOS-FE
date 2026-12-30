@@ -2,11 +2,11 @@
 
 **Experimental macOS 27.2.1 on the Galaxy Tab S10 FE Wi-Fi (SM-X520).** The APK handles setup, graphics checks, Apple downloads and a manually confirmed takeover on the tablet. No computer or ADB is needed. You must already have temporary root and a compatible root manager.
 
-[Download the FE 4 APK](https://github.com/Floppa-is-cool/oneMacOS-FE/raw/3e2304350b71283d9be9430c57c48e0e04daed29/OneMacOS-FE-4.apk) · [Release and checksums](https://github.com/Floppa-is-cool/oneMacOS-FE/releases/tag/v0.1.125-fe4) · [Test and recovery guide](fe/HARDWARE.md)
+[Download the FE 5 APK](https://github.com/Floppa-is-cool/oneMacOS-FE/raw/a5be555a020a13b077a4f695d8e1000566ff95d2/OneMacOS-FE-5.apk) · [Release and checksums](https://github.com/Floppa-is-cool/oneMacOS-FE/releases/tag/v0.1.125-fe5) · [Test and recovery guide](fe/HARDWARE.md)
 
-**FE 4 is host-tested only.** An earlier SM-X520 session showed a normal boot screen and a scrambled desktop. One UI recovered with SELinux enforcing. FE 4 corrects the row width used for padded linear buffers on Exynos. The tablet still needs to confirm the result. A takeover stops One UI and could freeze the tablet. Back up your work before testing. Keep both volume buttons accessible.
+**FE 5 needs an SM-X520 test.** On FE 4 the lock screen, Dock and external mouse and keyboard worked, but the menu bar and wallpaper were black. Dock icons bounced without opening windows. FE 5 adds direct touch, S Pen pointer events and changes to desktop rendering and memory settings. Save your work before testing. Keep both volume buttons accessible.
 
-**Updating from FE 2 or FE 3?** Install FE 4 over the existing app and tap **Set up and check GPU**. This updates the runtime in place. Keep your guest data and downloads by leaving the removal option alone.
+**Updating from FE 2, 3 or 4?** Install FE 5 over the existing app and tap **Set up and check GPU**. This updates the runtime in place. Keep your guest data and downloads by leaving the removal option alone.
 
 ## On the tablet
 

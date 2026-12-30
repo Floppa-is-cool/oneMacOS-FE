@@ -1,6 +1,6 @@
-# Building the FE 4 app with the paired 0.1.125-fe4 runtime
+# Building the FE 5 app with the paired 0.1.125-fe5 runtime
 
-Use the full OneMacOS-FE-source.tar.zst release asset, or clone the tagged repository and run `git submodule update --init app external/ikernel-oneios`. GitHub's automatic archives omit submodules. It contains the OneiOS tree, the pinned OneOS app and iDroid trees and both FE patches. Optional iOS authentication and installer submodules are unused. The runtime manifest records the FE code commit fad374ec3f0b7b0562a46cd99bc6032a1c9e2fc3. FE 4 rebuilds xnuhost and the Android preparation tool, retaining the 60 GB minimum and pinned guest payload. See REPORT.md for provenance. For a changed tree, record your own commit and dirty status when generating the manifest.
+Use the full OneMacOS-FE-source.tar.zst release asset, or clone the tagged repository and run `git submodule update --init app external/ikernel-oneios`. GitHub's automatic archives omit submodules. It contains the OneiOS tree, the pinned OneOS app and iDroid trees and both FE patches. Optional iOS authentication and installer submodules are unused. The runtime manifest records the FE code commit a754e0f12aa1709830100ba0de9976cde2e65ac7. FE 5 rebuilds xnuhost and the Android preparation tool, retaining the 60 GB minimum and pinned guest payload. See REPORT.md for provenance. For a changed tree, record your own commit and dirty status when generating the manifest.
 
 Run the Bash blocks in one non-root Linux x86-64 shell, starting in the extracted OneMacOS-FE directory. Use a new build directory outside the sources. The build reuses the official pinned prebuilt guest and GPU libraries. Rebuilding those components from scratch is a separate upstream workflow in docs/building.md and docs/port-handoff/gpu-patches.md. No Apple restore image is used to compile these artifacts.
 
@@ -51,14 +51,14 @@ cp -a "$B/base/"{LICENSE,LICENSE.ikernel} "$R/"
 { cat fe/NOTICE; echo; cat "$B/base/NOTICE"; } >"$R/NOTICE"
 cp -a "$B/base/lib/"{guest-mac,libreims_vgpu.so,LICENSES.ikernel-gpu.txt,oneios-display.dex,devices.json,checks.json,switches.json} "$R/lib/"
 cp -a "$B/base/bin/"{*ctl,lib*.so,oneios-audio,oneios-net.sh,oneios-display,oneios-drm-blit,oneios-encoder,reims-vgpu-compile} "$R/bin/"
-CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_OPT_LEVEL=1 "$T" build package phone-tool 0.1.125-fe4 "$R"
+CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_OPT_LEVEL=1 "$T" build package phone-tool 0.1.125-fe5 "$R"
 cp CREDITS.md "$R/"
 cp fe/xnuhost.conf "$R/lib/x520.conf"
 cp runtime/scripts/oneios_{switch,return}.sh "$R/scripts/"
 chmod 755 "$R"/scripts/*.sh
 sh runtime/package/elf-check.sh --api 33 "$R"
 "$T" package check "$R"
-"$T" package manifest "$R" 0.1.125-fe4 fad374ec3f0b7b0562a46cd99bc6032a1c9e2fc3 0 0.4.74 0
+"$T" package manifest "$R" 0.1.125-fe5 a754e0f12aa1709830100ba0de9976cde2e65ac7 0 0.4.74 0
 ```
 
 A warning about the missing virglrenderer/drm2kgsl hosted XNU renderer is expected with this source subset. The native iKernel path uses the separate ikernel-gpuhost and libreims_vgpu.so. Keep the two Rust subprojects' own linker settings.
@@ -101,7 +101,7 @@ aapt2 compile --dir fe/android/res -o "$A/res.zip"
 aapt2 link -I "$J" --manifest fe/android/AndroidManifest.xml -o "$A/base.apk" "$A/res.zip"
 javac -proc:none --release 17 -cp "$J:$B/model.jar:$stdlib" -d "$A/classes" fe/android/*.java "$A/Pins.java"
 keytool -genkeypair -alias androiddebugkey -keystore "$B/fe.keystore" -keyalg RSA -keysize 3072 -dname 'CN=OneMacOS-FE Local Test' -validity 3650
-out=$O/OneMacOS-FE-4.apk
+out=$O/OneMacOS-FE-5.apk
 (
   cd "$A"
   jar cf ui.jar -C classes .
@@ -127,7 +127,7 @@ Run as a regular user with local sockets enabled. Run the longer audio and camer
 
 ```bash
 sh fe/test.sh
-(cd runtime && cargo test --locked -p xnuhost --lib -- ikernel_host::scanout_link display::tests x520 pitch --test-threads=1)
+(cd runtime && cargo test --locked -p xnuhost --lib -- ikernel_host::options ikernel_host::scanout_link ikernel_host::touch ikernel_host::pen_link ikernel_host::hid pen::tests x520 pitch --test-threads=1)
 sh runtime/scripts/test-cpu-cap.sh
 sh runtime/scripts/test-return-failsafes.sh
 (cd runtime && cargo fmt --all --check && cargo test --locked -p onebridges -p xnuhost --lib -- --test-threads=1)
