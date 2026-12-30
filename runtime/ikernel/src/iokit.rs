@@ -1348,6 +1348,12 @@ fn add_virtual_services() {
 }
 
 fn add_virtual_services_for(is_mac: bool) {
+    // macOS has no iPhone storage budget. Disk Arbitration still requires a
+    // block device above disk0, independent of capacity and of the sibling
+    // IOBlockStorageDriver that publishes Activity Monitor counters.
+    if is_mac {
+        ensure_boot_storage_device(building_nodes(), true);
+    }
     let mut platform: c_int = -1;
     let mut top: u64 = 0;
     for (i, n) in g_nodes().iter().enumerate() {
@@ -1967,6 +1973,10 @@ fn size_disk() {
 // starts at the whole media. Insert its provider without renumbering nodes
 // or creating a second device with the same BSD name.
 fn publish_boot_storage_device(nodes: &mut Vec<Node>) {
+    ensure_boot_storage_device(nodes, false);
+}
+
+fn ensure_boot_storage_device(nodes: &mut Vec<Node>, mac: bool) {
     let Some(disk) = nodes.iter().position(|n| {
         n.cls == b"IOMedia"
             && n.planes == 1
@@ -1978,6 +1988,13 @@ fn publish_boot_storage_device(nodes: &mut Vec<Node>) {
     let parent = nodes[disk].parent;
     let Some(provider) = nodes.get(parent as usize).filter(|p| p.planes & 1 != 0) else { return };
     let Some(slot) = provider.children.iter().position(|&c| c == disk as c_int) else { return };
+    if mac
+        && registry_walk(nodes, disk as c_int, 1, 3)
+            .iter()
+            .any(|&i| conforms(&nodes[i as usize], b"IOBlockStorageDevice"))
+    {
+        return;
+    }
     if !conforms(provider, b"IOBlockStorageDevice") {
         let Some(id) = nodes.iter().map(|n| n.id).max().and_then(|id| id.checked_add(1)) else { return };
         let index = nodes.len() as c_int;
@@ -1989,12 +2006,15 @@ fn publish_boot_storage_device(nodes: &mut Vec<Node>) {
             planes: 1,
             parent,
             children: vec![disk as c_int],
-            props: Value::default(),
+            props: Value { t: T::kDict, ..Value::default() },
             car_touch: false,
             car_controls: false,
         });
         nodes[parent as usize].children[slot] = index;
         nodes[disk].parent = index;
+    }
+    if mac {
+        return;
     }
     // libpartition2 matches this boolean on the device and searches the
     // IOService parents of a volume for it. Only disk0's provider is root.
@@ -9960,6 +9980,67 @@ mod tests {
         assert_eq!(builds.load(Ordering::Relaxed), 1);
         *building_registry() = saved;
         REGISTRY_READY.store(loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn macos_disk_arbitration_finds_block_device_above_every_media() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        // fwprep attaches disk0 directly to AppleARMPE. The Mac never gets
+        // the phone storage budget which triggers the iPhone provider.
+        let mut nodes: Vec<Node> = Vec::new();
+        for (i, (class, bsd)) in [
+            ("AppleARMPE", ""),
+            ("IOMedia", "disk0"),
+            ("IOMedia", "disk0s1"),
+            ("AppleAPFSContainerScheme", ""),
+            ("AppleAPFSMedia", "disk1"),
+            ("AppleAPFSContainer", ""),
+            ("AppleAPFSVolume", "disk1s1"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut n = Node {
+                cls: class.as_bytes().to_vec(),
+                name: class.as_bytes().to_vec(),
+                id: i as u64 + 1,
+                parent: i as i32 - 1,
+                planes: 1,
+                ..Node::default()
+            };
+            if !bsd.is_empty() {
+                n.chain = chain(&[b"IOMedia", b"IOStorage", b"IOService"]);
+                set_prop(&mut n.props, b"BSD Name", vstr(bsd.as_bytes()));
+                set_prop(&mut n.props, b"Whole", vflag(matches!(bsd, "disk0" | "disk1")));
+            }
+            if let Some(parent) = nodes.last_mut() {
+                parent.children.push(i as i32);
+            }
+            nodes.push(n);
+        }
+        apply_disk_size(&mut nodes, Some(64 << 30), DiskProfile::Mac);
+        *building_nodes() = nodes;
+        add_virtual_services_for(true);
+        // DADiskCreateFromIOMedia walks recursive IOService parents and
+        // rejects the disk if no ancestor conforms to IOBlockStorageDevice.
+        let nodes = g_nodes();
+        for index in [1, 2, 4, 6] {
+            let parents = registry_walk(nodes, index, 1, 3);
+            let devices: Vec<_> =
+                parents.iter().copied().filter(|&p| conforms(&nodes[p as usize], b"IOBlockStorageDevice")).collect();
+            assert_eq!(devices.len(), 1, "media {index}, ancestors {parents:?}");
+            let device = &nodes[devices[0] as usize];
+            assert_eq!(device.children, [1]);
+            assert_eq!(device.props.t, T::kDict);
+            assert!(device.props.get(b"EmbeddedDeviceTypeRoot").is_none());
+            assert_eq!(nodes.iter().filter(|n| n.id == device.id).count(), 1);
+        }
+        assert_eq!(registry_walk(nodes, 0, 1, 1).iter().filter(|&&i| i == 6).count(), 1);
+        let count = nodes.len();
+        ensure_boot_storage_device(building_nodes(), true);
+        assert_eq!(g_nodes().len(), count);
     }
 
     #[test]
