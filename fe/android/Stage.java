@@ -20,6 +20,7 @@ final class Stage implements AutoCloseable {
     private static final String FE6_PREVIEW_LIST = "94114887242683fea56e4c25d786366c410157ba6f7884c32543b1d76a0176bb";
     private static final String FE6_LIST = "3571f868ee8b448cfee82900e8c9be639f3888bd68a15a77caabdc18a64c22a3";
     private static final String FE7_LIST = "7bfbe4cf405ef28331f50585fb13e43bec582e9b1e0ad1fa24fa66762743438d";
+    private static final String FE8_LIST = "cd9a789a72de17af68370b071002280ad3323c668fd21f627ca8f2abecb2e8a1";
     private static final String ROOT =
         "set -eu\numask 077\n[ \"$(id -u)\" = 0 ] || { echo 'Temporary root required'; exit 2; }\n"
         + "[ \"$(getprop ro.product.model):$(getprop ro.product.device)\" = SM-X520:gts10fewifi ] || exit 2\n"
@@ -49,7 +50,7 @@ final class Stage implements AutoCloseable {
     Stage(String apk, boolean rollback, Consumer<String> report) throws IOException {
         this.rollback = rollback;
         list = rollback ? FE7_LIST : Pins.LIST;
-        version = rollback ? "0.1.125-fe7" : "0.1.125-fe8";
+        version = rollback ? "0.1.125-fe7" : "0.1.125-fe9";
         owner = "[ ! -L .fe-owner ] && [ \"$(cat .fe-owner)\" = " + list
             + " ] || { echo 'Existing OneiOS stage left untouched'; exit 2; }\n";
         this.report = report;
@@ -66,7 +67,7 @@ final class Stage implements AutoCloseable {
         zip.close();
     }
     private ZipEntry entry(String path) throws IOException {
-        // Only these four entries differ. Never fall back to FE 8 for a missing rollback file.
+        // Only these four entries differ. Never fall back to FE 9 for a missing rollback file.
         boolean old = rollback && (path.equals("runtime.sha256") || path.equals("runtime/runtime.json")
             || path.equals("runtime/bin/ikernel") || path.equals("runtime/NOTICE"));
         ZipEntry e = zip.getEntry((old ? "assets/fe7/" : "assets/fe/") + path);
@@ -160,9 +161,9 @@ final class Stage implements AutoCloseable {
         String fresh = "if [ ! -e \"$s\" ] && [ ! -L \"$s\" ]; then\n"
                 + " if pidof xnuhost ikernel >/dev/null; then exit 2; fi\n"
                 + " mkdir -m 700 \"$s\"\n" + ENTER + " echo " + list + " > .fe-owner\nfi\n";
-        String migrate = rollback ? upgrade(Pins.LIST)
+        String migrate = rollback ? upgrade(Pins.LIST) + upgrade(FE8_LIST)
                 : upgrade(FE2_LIST) + upgrade(FE3_LIST) + upgrade(FE4_LIST) + upgrade(FE5_LIST)
-                + upgrade(FE6_PREVIEW_LIST) + upgrade(FE6_LIST) + upgrade(FE7_LIST);
+                + upgrade(FE6_PREVIEW_LIST) + upgrade(FE6_LIST) + upgrade(FE7_LIST) + upgrade(FE8_LIST);
         String status = run(ROOT + (rollback ? "" : fresh) + ENTER + IDLE + migrate + owner
                 + "if [ -e .fe-installed ]; then echo '@@INSTALLED'; fi\necho '@@STAGE'",
             "@@STAGE");
@@ -244,6 +245,16 @@ final class Stage implements AutoCloseable {
                 + " echo 'Application starts'\n"
                 + " recent | LC_ALL=C grep -E 'ikernel: (enter_image|posix_spawn) .*/"
                 + "(TextEdit|Calculator|Safari|System Settings|Terminal|Preview)( |$)' | tail -n 10 | cut -c1-240\n"
+                + " echo 'Hardware and performance'\n"
+                + " hardware() { LC_ALL=C grep -oE 'ikernel: (Mac direct file lookup enabled"
+                + "|enter_image pid [0-9]+ /[A-Za-z0-9_./ -]+/(airportd|WiFiAgent|powerd|bluetoothd)$"
+                + "|battery link: (connected, [0-9]+%( charging)?|no initial reading|a write failed)"
+                + "|battery: the bridge did not open|net uplink: (published )?primary=[a-zA-Z0-9_-]+"
+                + "|wifi control: (listening|cannot listen|scan done: [0-9]+ networks|join failed|join could not start|power [01](: errno [0-9]+)?)"
+                + "|wifi: unhandled APPLE80211 req=[0-9]+ set=[01]"
+                + "|bt: (listening|cannot listen|off|guest client connected|HCI open failed|controller did not become ready)"
+                + "|input: power key (down|up)|side key: sent Lock Screen shortcut)'; }\n"
+                + " { early | hardware | head -n 18; recent | hardware | tail -n 12; } | LC_ALL=C sort -u\n"
                 + " echo 'Menu bar services'\n"
                 + " menu() { LC_ALL=C grep -E 'ikernel: (enter_image pid [0-9]+ .*/(MenuBarAgent|SystemUIServer)$|pid [0-9]+ .*/(MenuBarAgent|SystemUIServer)[)] exits, status)' | cut -c1-300; }\n"
                 + " { early | menu | head -n 6; recent | menu | tail -n 6; } | LC_ALL=C sort -u\n"
