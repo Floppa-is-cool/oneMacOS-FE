@@ -1,14 +1,14 @@
-# OneMacOS-FE 6 | Tablet-only test and rollback
+# OneMacOS-FE 7 | Tablet-only test and rollback
 
-**FE 6 has only been tested on the build host.** On FE 5 a return to One UI left finger touch unavailable until a restart. Avoid FE 5 takeover. If affected, use the S Pen or keyboard to save work and restart normally. Confirm finger touch in One UI before continuing. An earlier build displayed a scrambled desktop after a normal startup screen. No PC or ADB is required. Stop at any refusal, GPU fault, unexpected heat, artifact or failed return. Have a backup. Keep the hardware buttons accessible. Save all open work before switching.
+**FE 7 has only been tested on the build host.** On FE 5 a return to One UI left finger touch unavailable until a restart. Avoid FE 5 takeover. If affected, use the S Pen or keyboard to save work and restart normally. Confirm finger touch in One UI before continuing. An earlier build displayed a scrambled desktop after a normal startup screen. No PC or ADB is required. Stop at any refusal, GPU fault, unexpected heat, artifact or failed return. Have a backup. Keep the hardware buttons accessible. Save all open work before switching.
 
 ## 1. Install
 
-Use only the Wi-Fi SM-X520 (gts10fewifi), stock One UI and Samsung GPU driver, existing temporary root with su, and a root manager providing BusyBox and resetprop at the upstream locations. The APK does not grant root. Leave other OneOS or OneiOS sessions closed. The app requires a fresh /data/local/tmp/oneios directory or a verified FE 2, FE 3, FE 4, FE 5 or FE 6 stage it owns. It refuses to overwrite an older CLI or unrelated installation.
+Use only the Wi-Fi SM-X520 (gts10fewifi), stock One UI and Samsung GPU driver, existing temporary root with su, and a root manager providing BusyBox and resetprop at the upstream locations. The APK does not grant root. Leave other OneOS or OneiOS sessions closed. The app requires a fresh /data/local/tmp/oneios directory or a verified FE 2, FE 3, FE 4, FE 5, FE 6 or FE 7 stage it owns. It refuses to overwrite an older CLI or unrelated installation.
 
-**Updating FE 2 through FE 5** — Return to Android and let any preparation finish. Install the new APK over the current app, then tap **Set up and check GPU** again. The app verifies the old runtime and stages the new one without deleting the macOS root or scratch downloads. Do not select **Remove FE runtime and guest** to update. If setup finds your prepared guest, skip downloading and run full preflight. Before another switch, tap **Read session logs** and save **Copy report** to keep display details from the previous session.
+**Updating FE 2 through FE 6** — Return to Android and let any preparation finish. Install the new APK over the current app, then tap **Set up and check GPU** again. The app verifies the old runtime and stages the new one without deleting the macOS root or scratch downloads. Do not select **Remove FE runtime and guest** to update. If setup finds your prepared guest, skip downloading and run full preflight. Before another switch, tap **Read session logs** and save **Copy report** to keep display details from the previous session.
 
-Download OneMacOS-FE-6.apk from the GitHub prerelease. Verify its SHA-256 against SHA256SUMS with a trusted Android file hashing tool. Install the APK and open OneMacOS-FE. The ARM64 runtime is inside. No separate runtime import or image download is needed. Check both volume keys, the Side key, Wi-Fi, sound and touch in Android. Record the Android build. Connect USB input devices if available.
+Download OneMacOS-FE-7.apk from the GitHub prerelease. Verify its SHA-256 against SHA256SUMS with a trusted Android file hashing tool. Install the APK and open OneMacOS-FE. The ARM64 runtime is inside. No separate runtime import or image download is needed. Check both volume keys, the Side key, Wi-Fi, sound and touch in Android. Record the Android build. Connect USB input devices if available.
 
 ## Inspect an existing FE 5 crash without another boot
 
@@ -45,7 +45,9 @@ After One UI recovers, check finger touch before relying on the return log. If i
 
 Check for `framebuffers as wide as their pitch` and the first `imported buffer` line. For example, a linear AB24 frame with a 5888-byte stride should register a width of 1472 with `src 1440x2304` on a portrait panel. An unpadded frame needs no separate source width. These are examples. If the lines persist, return immediately and save these entries, including the modifier and first flip, before testing again. The app reads startup details from the first 4 MiB and input, app starts and faults from bounded sections of the log. Missing entries leave the diagnosis open.
 
-### FE 6 input and desktop test
+### FE 7 input and desktop test
+
+After login, if Terminal opens, run `diskutil info /` and `diskutil info /System/Volumes/Data`. Check for disk1s1 and disk1s2 respectively. Record errors verbatim. Return to One UI and check whether filecoordinationd still faults at 0x18482c260 or ControlCenter traps at 0x197ccdf4c. Treat each outcome separately. A short log without a fault cannot prove recovery.
 
 Keep your existing RAM Plus setting and have a working mouse or keyboard available. Check the lock screen first. With the keyboard below the tablet, compare pen hover to the tip near all four corners. Move the pen well away before testing finger input to avoid palm rejection. Verify the input log says "passive digitizers", touch rotation 90 for scanout 270, and both a first contact and a sent touch frame. After login check the wallpaper, menu bar and Dock separately. If the desktop is usable, hover over a Dock icon with the S Pen, tap once with a finger and compare the position with the mouse. Try Calculator or TextEdit and check whether an actual window appears. Avoid repeated clicks if an icon only bounces. Return promptly on failures.
 

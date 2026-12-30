@@ -145,7 +145,7 @@ public final class Preflight extends Activity {
                 append(i.getName());
         }
         remove = button(body, "Remove FE runtime and guest", CARD, AMBER, () -> confirm(Step.REMOVE));
-        text(body, "Built on OneiOS, OneOS and iDroid   ·   FE 6", 13, DIM);
+        text(body, "Built on OneiOS, OneOS and iDroid   ·   FE 7", 13, DIM);
         show("Check finger touch in One UI first. Desktop services and apps may still crash.");
     }
     private void append(String line) {
@@ -228,7 +228,7 @@ public final class Preflight extends Activity {
             new AlertDialog.Builder(this)
                 .setTitle(boot ? "Stop One UI and switch?" : "Delete this FE installation?")
                 .setMessage(boot ? "FE 5 caused a reported loss of finger touch in One UI until restart. "
-                            + "FE 6 is unverified. Hold both volume keys for 3 seconds to return. "
+                            + "FE 7 is unverified. Hold both volume keys for 3 seconds to return. "
                             + "If frozen, hold Side and Volume Down for at least 7 seconds."
                                  : "This permanently deletes the FE runtime, macOS installation, guest data, "
                             + "downloads and logs. Only continue after returning to One UI.")

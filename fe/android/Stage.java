@@ -18,6 +18,7 @@ final class Stage implements AutoCloseable {
     private static final String FE5_LIST = "638128d3e961ea0751b0f68fa67cf71cd555486bcb762ba841963e193fd09b04";
     // The early downloads-branch build predated lookup on stripped caches.
     private static final String FE6_PREVIEW_LIST = "94114887242683fea56e4c25d786366c410157ba6f7884c32543b1d76a0176bb";
+    private static final String FE6_LIST = "3571f868ee8b448cfee82900e8c9be639f3888bd68a15a77caabdc18a64c22a3";
     private static final String ROOT =
         "set -eu\numask 077\n[ \"$(id -u)\" = 0 ] || { echo 'Temporary root required'; exit 2; }\n"
         + "[ \"$(getprop ro.product.model):$(getprop ro.product.device)\" = SM-X520:gts10fewifi ] || exit 2\n"
@@ -129,7 +130,7 @@ final class Stage implements AutoCloseable {
     private String run(String script, String expected) throws Exception {
         return run(script, Collections.emptyList(), expected);
     }
-    // FE 2 through FE 5 used the same root helper and switch. Verify before changing either marker.
+    // FE 2 through FE 6 used the same root helper and switch. Verify before changing either marker.
     // The existing installer replaces runtime/ only. Never remove the guest or scratch directory.
     private String upgrade(String priorList) {
         return "if [ -f .fe-owner ] && [ ! -L .fe-owner ] && [ \"$(cat .fe-owner)\" = " + priorList
@@ -150,7 +151,7 @@ final class Stage implements AutoCloseable {
                 + " if pidof xnuhost ikernel >/dev/null; then exit 2; fi\n"
                 + " mkdir -m 700 \"$s\"\n" + ENTER + " echo " + Pins.LIST + " > .fe-owner\nfi\n" + ENTER
                 + IDLE + upgrade(FE2_LIST) + upgrade(FE3_LIST) + upgrade(FE4_LIST) + upgrade(FE5_LIST)
-                + upgrade(FE6_PREVIEW_LIST) + OWN
+                + upgrade(FE6_PREVIEW_LIST) + upgrade(FE6_LIST) + OWN
                 + "if [ -e .fe-installed ]; then echo '@@INSTALLED'; fi\necho '@@STAGE'",
             "@@STAGE");
         if (status.contains("@@INSTALLED\n")) {
@@ -176,7 +177,7 @@ final class Stage implements AutoCloseable {
             payload.add(path);
         }
         cmd.append("sh " + H + " finish runtime " + files.size()
-            + " 0.1.125-fe6 1 bin/xnuhost 1 0 none none none </dev/null\n"
+            + " 0.1.125-fe7 1 bin/xnuhost 1 0 none none none </dev/null\n"
             + verify("runtime.sha256", Pins.LIST) + verify("oneios_switch.sh", Pins.SWITCH)
             + "cp runtime/lib/x520.conf config/xnuhost.conf\nchmod 600 config/xnuhost.conf\n"
             + "touch .fe-installed\necho '@@RUNTIME'");
