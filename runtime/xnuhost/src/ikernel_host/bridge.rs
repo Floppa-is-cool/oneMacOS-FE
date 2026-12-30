@@ -117,6 +117,7 @@ pub struct Paths {
     pub bt_disabled: bool,
     /// Enable S Pen reader (`pen=auto`)
     pub pen_enabled: bool,
+    pub passive_digitizers: bool,
     pub pen_rotate: Option<u32>,
     pub pen_mirror: bool,
     pub panel_width: u32,
@@ -179,6 +180,7 @@ impl Default for Paths {
             bt_sim: false,
             bt_disabled: false,
             pen_enabled: false,
+            passive_digitizers: false,
             pen_rotate: None,
             pen_mirror: false,
             panel_width: 0,
@@ -430,6 +432,7 @@ impl Bridge {
             }
         }
         let mut bo = bright::Options::from_env();
+        bo.passive_digitizers = self.paths.passive_digitizers;
         bo.aot_enable &= self.paths.touch_wake != WakePolicy::Disabled;
         if self.paths.pen_enabled && PenReader::probe_present() {
             bo.pen_ic = true;

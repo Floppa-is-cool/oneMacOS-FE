@@ -97,6 +97,8 @@ pub struct Options {
     pub als_name: Option<String>,
     /// None: /sys/class/sec (the touch IC's power state, README.md)
     pub touch_dir: Option<PathBuf>,
+    /// Leave touch, pen and gesture control nodes to Android, including on shutdown.
+    pub passive_digitizers: bool,
     /// 0: 50. The slider's start when One UI left the panel at 0 (ONEIOS_BRIGHT_START)
     pub start_percent: u32,
     /// The IC is not put to sleep at iOS's display off (ONEIOS_TSP_OFF=0)
@@ -658,13 +660,13 @@ impl Bright {
         let touch_dir = o.touch_dir.clone().unwrap_or_else(|| "/sys/class/sec".into());
         {
             let mut touch = lock(&b.panel.touch);
-            if !treble {
+            if !treble && !o.passive_digitizers {
                 touch.nodes = touch_find(&touch_dir);
             }
             b.info.touch_nodes = touch.nodes.len();
             // The S Pen's IC beside them (pen_find): woken, slept and woken again with the touch IC, in the same
             // writes.
-            if !treble && o.pen_ic && touch.nodes.len() < TOUCH_MAX {
+            if !treble && !o.passive_digitizers && o.pen_ic && touch.nodes.len() < TOUCH_MAX {
                 if let Some(pen) = pen_find(&touch_dir) {
                     touch.nodes.push(pen);
                     b.info.pen_nodes = 1;
@@ -672,7 +674,9 @@ impl Bright {
             }
         }
         let touch_dir_text = touch_dir.display().to_string();
-        if treble {
+        if o.passive_digitizers {
+            br_info!("brightness: touch: passive digitizers, no touch, gesture or pen power writes");
+        } else if treble {
             br_info!(
                 "brightness: touch: treble: no vendor-neutral power node for the touch IC: left alone (the panel \
                  driver's own)"
@@ -724,7 +728,7 @@ impl Bright {
                 "brightness: pen: the S Pen's IC ({}) woken (2,0 then 2,1); it sleeps and wakes with the touch IC",
                 lock(&b.panel.touch).nodes[b.info.touch_nodes].display()
             );
-        } else if o.pen_ic && !treble {
+        } else if o.pen_ic && !treble && !o.passive_digitizers {
             br_info!(
                 "brightness: pen: no writable {touch_dir_text}/sec_epen/enabled of sec_e-pen: the pen IC's power state \
                  is left alone (it may send nothing)"
@@ -1552,6 +1556,18 @@ mod panel_write_tests {
             aot_enable: true,
             ..Options::default()
         };
+        // FE: even explicit wake and pen options must leave Samsung controller state intact.
+        let passive = Options { passive_digitizers: true, ..o.clone() };
+        let b = Bright::open(&passive).unwrap();
+        assert_eq!((b.info().touch_nodes, b.info().pen_nodes), (0, 0));
+        b.display(false, None);
+        b.key();
+        b.display(true, None);
+        b.shutdown();
+        for digitizer in [&tsp, &pen] {
+            assert_eq!(fs::read_to_string(digitizer.join("enabled")).unwrap(), "0,0\n");
+            assert_eq!(fs::read_to_string(digitizer.join("cmd")).unwrap(), "");
+        }
         let b = Bright::open(&o).unwrap();
         assert_eq!(fs::read_to_string(tsp.join("cmd")).unwrap(), "aot_enable,1\n");
         assert_eq!(fs::read_to_string(pen.join("cmd")).unwrap(), "");
