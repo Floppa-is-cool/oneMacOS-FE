@@ -47,9 +47,9 @@ Check for `framebuffers as wide as their pitch` and the first `imported buffer` 
 
 ### FE 7 input and desktop test
 
-After login, if Terminal opens, run `diskutil info /` and `diskutil info /System/Volumes/Data`. Check for disk1s1 and disk1s2 respectively. Record errors verbatim. Return to One UI and check whether filecoordinationd still faults at 0x18482c260 or ControlCenter traps at 0x197ccdf4c. Treat each outcome separately. A short log without a fault cannot prove recovery.
-
 Keep your existing RAM Plus setting and have a working mouse or keyboard available. Check the lock screen first. With the keyboard below the tablet, compare pen hover to the tip near all four corners. Move the pen well away before testing finger input to avoid palm rejection. Verify the input log says "passive digitizers", touch rotation 90 for scanout 270, and both a first contact and a sent touch frame. After login check the wallpaper, menu bar and Dock separately. If the desktop is usable, hover over a Dock icon with the S Pen, tap once with a finger and compare the position with the mouse. Try Calculator or TextEdit and check whether an actual window appears. Avoid repeated clicks if an icon only bounces. Return promptly on failures.
+
+If Terminal opens, run `diskutil info /` and `diskutil info /System/Volumes/Data`. Check for disk1s1 and disk1s2 respectively. Record errors verbatim. Return to One UI and check whether filecoordinationd still faults at 0x18482c260 or ControlCenter traps at 0x197ccdf4c. Treat each outcome separately. A short log without a fault cannot prove recovery.
 
 Use **Read session logs** once. Check **Guest display at startup** for `RB_DISABLE_GPU=0` on the full stock path or `1` on the conservative path. Review **Input and memory policy**, **Desktop starts**, **Application starts**, **App exits and faults**, **Shared cache symbols**, **Guest faults and memory pressure** and **First input events**. Include those sections and your observations when reporting an issue. Redact personal details. A launch record confirms process creation only. A window that accepts input is the app test.
 

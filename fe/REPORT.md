@@ -1,6 +1,21 @@
-# OneMacOS-FE 0.1.125-fe6 | Compatibility report
+# OneMacOS-FE 0.1.125-fe7 | Compatibility report
 
-**FE 6 is host-tested only. It has not been booted on an SM-X520.** See HARDWARE.md for the staged procedure and rollback.
+**FE 7 is host-tested only. It has not been booted on an SM-X520.** See HARDWARE.md for the staged procedure and rollback.
+
+## FE 7 disk discovery
+
+Two new host tests failed on the previous implementation. Both now pass. See [DISK-DISCOVERY.md](DISK-DISCOVERY.md) for the failure conditions, source comparison with Apple and pinned iDroid, test commands and host limitations.
+
+- The macOS I/O registry lacked the block device ancestor required by Disk Arbitration to create disk descriptions. The corrected registry exposes that parent above disk0. This could explain the null description seen in the FE 5 filecoordinationd stack.
+- Volume queries now use the prepared APFS UUIDs and the Preboot name for the Preboot and OS cryptex mounts. Clients caching old IDs may need to resolve paths again.
+- The guest root and Samsung drivers are unchanged. The test did not run Apple's daemons. ControlCenter, the black background, app window creation and input still require device verification.
+
+### FE 7 host checks
+
+- All 17 focused iKernel tests, 22 preparation tests and 12 symbol lookup tests passed. One benchmark was ignored. The broader baseline had four unresolved memory-copy tests on this Linux host. See DISK-DISCOVERY.md for details.
+- The simulated preflight passed with 13 negative cases. CPU and thermal policy tests and the return failsafe suite passed. No takeover was launched.
+- The API 33 ELF check covered 16 dynamic and 11 static files. All 48 archive payloads matched the manifest sizes, modes and SHA-256 values. The signed APK passed v3 verification, certificate comparison, ZIP checks, alignment and comparison with the extracted runtime. Only iKernel, the Android preparation tool, the notice and runtime manifest differed from FE 6.
+- A non-root JVM fixture staged the signed APK with a simulated root command. Fresh install, repeat verification, removal and upgrades from FE 5 and FE 6 passed. Sample guest, scratch, download and session files retained their hashes. A modified FE 6 runtime was rejected before ownership changed. These fixtures did not touch a tablet or run macOS.
 
 ## SM-X520 owner evidence from FE 5
 
@@ -86,8 +101,8 @@ The intended path is native ARM64 iKernel with Samsung's system Vulkan loader an
 
 ## Source and binary provenance
 
-- [OneiOS](https://github.com/akshaynexus/OneiOS/tree/e0ba5e34dc81dfe7ce5e2ecfa873506e3e3ee1c6) main HEAD checked at checkout. The runtime records FE build commit 33fbb75ce20006018cfc3d1d87ac92b7c6cfcf50. The public import preserves the source as separate commits with new IDs. Upstream CI templates are archived under docs/upstream-workflows to avoid triggering upstream release jobs. The app pin is a0415b96d5b37bec46780b7b9018f7fc8582954b and iDroid is 1a7bdada05131e92e64c99215f5cbeb6381c6528. Two app patches are supplied separately inside fe/ so the original pin is preserved.
-- Built xnuhost, ikernel, ikernel-gpuhost, x520, the controller and Linux tool locally. FE 6 rebuilds xnuhost, iKernel, the controller and the on-device Android tool. The FE configuration, guest components, Reims and GPU host are unchanged from FE 5. The repository's release-guest-pin.txt selects v0.1.125 at b269eeb897e6b9f3349a8d9006e8006ba5cc41b2. The release archive SHA-256 and 195 manifest entries were checked. It supplies libreims_vgpu.so, the macOS Reims wire-v3 bundle, iDroidAudio, DNS and input guest helpers and support binaries. The guest and Reims binaries were reused from this pin. The source replay is an independent compatibility check.
+- [OneiOS](https://github.com/akshaynexus/OneiOS/tree/e0ba5e34dc81dfe7ce5e2ecfa873506e3e3ee1c6) main HEAD checked at checkout. The runtime records FE build commit e7d03910feac76d5f637328092f59e9301a59316. The public import preserves the source as separate commits with new IDs. Upstream CI templates are archived under docs/upstream-workflows to avoid triggering upstream release jobs. The app pin is a0415b96d5b37bec46780b7b9018f7fc8582954b and iDroid is 1a7bdada05131e92e64c99215f5cbeb6381c6528. Two app patches are supplied separately inside fe/ so the original pin is preserved.
+- Built xnuhost, ikernel, ikernel-gpuhost, x520, the controller and Linux tool locally. FE 7 rebuilds iKernel, the controller and the on-device Android tool. The FE configuration, guest components, Reims and GPU host are unchanged from FE 6. The repository's release-guest-pin.txt selects v0.1.125 at b269eeb897e6b9f3349a8d9006e8006ba5cc41b2. The release archive SHA-256 and 195 manifest entries were checked. It supplies libreims_vgpu.so, the macOS Reims wire-v3 bundle, iDroidAudio, DNS and input guest helpers and support binaries. The guest and Reims binaries were reused from this pin. The source replay is an independent compatibility check.
 - [iDroid PR 3006](https://github.com/tiann/iDroid/pull/3006) merged at 3ed87ac6a5e9e18fabff9c35686ec73f018e0de1. The copied-chunk CPU cache patch appears once. Replayed 55 iDroid, 28 GPU host and 3 userland patches on Reims 3b899cbdf39314775630789ea9969b660c89e82a after Android preparation. Resulting tree 03b3a67efdb57f771353b12060b0bf53378758cc. No duplicate fix. The reported FE+ Safari 22–27 to 30 fps change is external evidence only.
 - The four MacBookAir10,1 members were downloaded privately from the [Apple 26B131 IPSW](https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/UniversalMac_27.2.1_26B131_Restore.ipsw) using the URLs and selection in prepare_macos.rs. Direct remotezip access stalled in this environment. HTTPS range requests supplied the ZIP directory and data for OneiOS remotezip processing. Independent length, CRC-32 and SHA-256 checks matched. APPLE-INPUTS.sha256 contains local measurements, not Apple signatures. No Apple images or prepared root are distributed. The FE 5 report shows a prepared root passing the runtime check.
 - Retained upstream credits and licenses. Signed locally for testing. APK signing certificate SHA-256 is `fca10c0b56d61be3a995e2fe28e930c1572d3b1e620a72b1cacb446b62fae441`. Check the file hashes in SHA256SUMS separately.

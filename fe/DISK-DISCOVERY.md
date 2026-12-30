@@ -1,6 +1,6 @@
 # SM-X520 disk discovery tests after FE 6
 
-These source changes are outside the FE 6 release. No tablet boot has tested them. The [FE 5 crash analysis](REPORT.md#fe-5-crash-analysis) identifies a null access during filecoordinationd startup. This test exercises iKernel's side of disk discovery with synthetic data. It does not execute Apple daemons.
+These changes first ship in FE 7. No tablet boot has tested them. The [FE 5 crash analysis](REPORT.md#fe-5-crash-analysis) identifies a null access during filecoordinationd startup. This test exercises iKernel's side of disk discovery with synthetic data. It does not execute Apple daemons.
 
 ## APFS volume identity
 
