@@ -696,3 +696,15 @@ fn immediates_and_objc_stubs() {
     assert_eq!(cache.objc_stub_selector(A + 0x384), None);
     assert_eq!(cache.objc_stub_selector(A + 0x300), None);
 }
+
+#[test]
+fn direct_lookup_without_local_symbols_preserves_image_names() {
+    let f = fixture("stripped");
+    std::fs::remove_file(f.dsc.join("dyld_shared_cache_arm64e.symbols")).unwrap();
+    let (rc, out, err) = f.run(&["--no-index", "--slide", "0", "0x180001408", "0x180010808"]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(out.contains("Local symbols unavailable"), "{out}");
+    assert!(out.contains("libalpha.dylib  _b_same + 0x208"), "{out}");
+    assert!(out.contains("Beta  _beta_fn + 0x8"), "{out}");
+    assert!(Cache::open(&f.dsc).unwrap().raw_symbols(0).is_err());
+}

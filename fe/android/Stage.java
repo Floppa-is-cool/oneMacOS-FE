@@ -16,6 +16,8 @@ final class Stage implements AutoCloseable {
     private static final String FE3_LIST = "cf3686e02f58d537fc64b19646554b78e5ed33a3575a130d400f228a7fd27d04";
     private static final String FE4_LIST = "8915aaf117b20413276f352acd64aac6164239b4b7b2827cdcd90c7bf1acfe9e";
     private static final String FE5_LIST = "638128d3e961ea0751b0f68fa67cf71cd555486bcb762ba841963e193fd09b04";
+    // The early downloads-branch build predated lookup on stripped caches.
+    private static final String FE6_PREVIEW_LIST = "94114887242683fea56e4c25d786366c410157ba6f7884c32543b1d76a0176bb";
     private static final String ROOT =
         "set -eu\numask 077\n[ \"$(id -u)\" = 0 ] || { echo 'Temporary root required'; exit 2; }\n"
         + "[ \"$(getprop ro.product.model):$(getprop ro.product.device)\" = SM-X520:gts10fewifi ] || exit 2\n"
@@ -147,7 +149,8 @@ final class Stage implements AutoCloseable {
         String status = run(ROOT + "if [ ! -e \"$s\" ] && [ ! -L \"$s\" ]; then\n"
                 + " if pidof xnuhost ikernel >/dev/null; then exit 2; fi\n"
                 + " mkdir -m 700 \"$s\"\n" + ENTER + " echo " + Pins.LIST + " > .fe-owner\nfi\n" + ENTER
-                + IDLE + upgrade(FE2_LIST) + upgrade(FE3_LIST) + upgrade(FE4_LIST) + upgrade(FE5_LIST) + OWN
+                + IDLE + upgrade(FE2_LIST) + upgrade(FE3_LIST) + upgrade(FE4_LIST) + upgrade(FE5_LIST)
+                + upgrade(FE6_PREVIEW_LIST) + OWN
                 + "if [ -e .fe-installed ]; then echo '@@INSTALLED'; fi\necho '@@STAGE'",
             "@@STAGE");
         if (status.contains("@@INSTALLED\n")) {
@@ -243,7 +246,13 @@ final class Stage implements AutoCloseable {
                 + " focus() { faults | LC_ALL=C grep -E '/(Finder|TextEdit|Calculator|Safari|System Settings|Terminal|Preview|WallpaperAgent|MenuBarAgent|ControlCenter|filecoordinationd) pid '; }\n"
                 + " { early | focus | head -n 8; recent | focus | tail -n 8; } | LC_ALL=C sort -u | cut -c1-320\n"
                 + " addresses() { LC_ALL=C grep -oE '(pc|lr) 0x[0-9a-fA-F]{8,16}([ ]|$)' | cut -d' ' -f2; }\n"
-                + " addrs=$( { early | focus | addresses | head -n 32; recent | focus | addresses | tail -n 32; early | faults | addresses | head -n 16; } | LC_ALL=C sort -u | head -n 32 )\n"
+                + " echo 'Storage and desktop services'\n"
+                + " { early | LC_ALL=C grep -E 'ikernel: (enter_image|jetsam:|pid |guest ).*/(diskarbitrationd|chronod|launchservicesd|filecoordinationd|opendirectoryd|secinitd)( |[)]|$)' | head -n 12; recent | LC_ALL=C grep -E 'ikernel: jetsam:' | tail -n 6; } | cut -c1-300\n"
+                + " echo 'Selected fault frames'\n"
+                + " traces() { LC_ALL=C grep -E -A 14 'ikernel: guest .*/(Finder|TextEdit|Calculator|Safari|System Settings|Terminal|Preview|WallpaperAgent|MenuBarAgent|ControlCenter|filecoordinationd|diskarbitrationd|chronod) pid [0-9]+.*signal [0-9]' | LC_ALL=C grep -E 'ikernel: (guest .*pid [0-9]+.*signal [0-9]| +frame +[0-9]+ 0x[0-9a-fA-F]+)' | cut -c1-320; }\n"
+                + " stack=$( { early | traces | head -n 24; recent | traces | tail -n 24; } )\n"
+                + " printf '%s\\n' \"$stack\"\n"
+                + " addrs=$( { early | focus | addresses | head -n 16; recent | focus | addresses | tail -n 16; printf '%s\\n' \"$stack\" | LC_ALL=C grep -oE 'frame +[0-9]+ 0x[0-9a-fA-F]{8,16}' | LC_ALL=C grep -oE '0x[0-9a-fA-F]+'; early | faults | addresses | head -n 12; } | LC_ALL=C sort -u | head -n 64 )\n"
                 + " if [ -n \"$addrs\" ]; then\n"
                 + "  root=\"$PWD/ikernel-macos-root\"\n"
                 + "  cache=\n"
@@ -254,7 +263,7 @@ final class Stage implements AutoCloseable {
                 + "  done\n"
                 + "  echo 'Shared cache symbols'\n"
                 + "  if [ -n \"$cache\" ] && [ ! -L \"$root\" ]; then\n"
-                + "   printf '%s\\n' \"$addrs\" | runtime/bin/oneios-tool sym --no-index --dsc \"$cache\" --slide 0 --stdin 2>&1 | head -n 34 | cut -c1-240\n"
+                + "   printf '%s\\n' \"$addrs\" | runtime/bin/oneios-tool sym --no-index --dsc \"$cache\" --slide 0 --stdin 2>&1 | head -n 66 | cut -c1-240\n"
                 + "  else echo 'Guest cache unavailable'; fi\n"
                 + " fi\n"
                 + " echo 'First input events'\n"

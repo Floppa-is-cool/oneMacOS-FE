@@ -497,6 +497,9 @@ fn direct(cache: &Cache, o: &Options, out: &mut dyn Write) -> Result<()> {
         }
     };
     let ranges = cache.text_ranges()?;
+    if cache.lacks_locals() {
+        writeln!(out, "Local symbols unavailable. Nearest image symbols may belong to another function.")?;
+    }
     let mut table: HashMap<u32, Vec<(u64, std::borrow::Cow<str>)>> = HashMap::new();
     for &a in &o.addrs {
         let u = a - slide;
@@ -510,7 +513,7 @@ fn direct(cache: &Cache, o: &Options, out: &mut dyn Write) -> Result<()> {
             continue;
         };
         if let std::collections::hash_map::Entry::Vacant(slot) = table.entry(image) {
-            slot.insert(cache.symbols(image as usize)?);
+            slot.insert(cache.sorted_symbols(image as usize, true)?);
         }
         let syms = &table[&image];
         let path = &cache.images[image as usize].1;

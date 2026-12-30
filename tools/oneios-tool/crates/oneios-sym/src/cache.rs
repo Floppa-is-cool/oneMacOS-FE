@@ -343,6 +343,14 @@ impl Cache {
     /// dsc.py's `symbols` before the sort: (value, the name's bytes) from the image's own symbol table (defined
     /// symbols in a section) and from the cache's local symbols (the `.symbols` file).
     pub fn raw_symbols(&self, index: usize) -> Result<Vec<(u64, &[u8])>> {
+        self.read_symbols(index, false)
+    }
+
+    pub(crate) fn lacks_locals(&self) -> bool {
+        self.symbols_file.is_none()
+    }
+
+    fn read_symbols(&self, index: usize, allow_stripped: bool) -> Result<Vec<(u64, &[u8])>> {
         let addr = self.images[index].0;
         let mut out = Vec::new();
         let mut linkedit: Option<usize> = None;
@@ -370,6 +378,11 @@ impl Cache {
                 }
             }
         }
+        // An installed Mac cache may contain only the image symbol tables. Never
+        // use this fallback to build a persistent index or hide a corrupt sidecar.
+        if allow_stripped && self.lacks_locals() {
+            return Ok(out);
+        }
         let sym: &[u8] = self
             .symbols_file
             .as_ref()
@@ -393,8 +406,15 @@ impl Cache {
 
     /// dsc.py's `symbols`: (value, name) sorted by value, then by the name's text.
     pub fn symbols(&self, index: usize) -> Result<Vec<(u64, Cow<'_, str>)>> {
-        let mut out: Vec<(u64, Cow<str>)> =
-            self.raw_symbols(index)?.into_iter().map(|(v, n)| (v, String::from_utf8_lossy(n))).collect();
+        self.sorted_symbols(index, false)
+    }
+
+    pub(crate) fn sorted_symbols(&self, index: usize, allow_stripped: bool) -> Result<Vec<(u64, Cow<'_, str>)>> {
+        let mut out: Vec<(u64, Cow<str>)> = self
+            .read_symbols(index, allow_stripped)?
+            .into_iter()
+            .map(|(v, n)| (v, String::from_utf8_lossy(n)))
+            .collect();
         out.sort();
         Ok(out)
     }
