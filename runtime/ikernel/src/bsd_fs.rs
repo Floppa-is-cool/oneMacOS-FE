@@ -3471,6 +3471,23 @@ unsafe fn guest_getattrlist(
     r
 }
 
+#[cfg(test)]
+pub(crate) fn test_mac_volume(guest: &CStr) -> (Vec<u8>, Vec<u8>, [u8; 16]) {
+    // ATTR_VOL_NAME | ATTR_VOL_UUID | ATTR_VOL_INFO. Use the actual packed
+    // response and statfs mount source, without a guest address space.
+    let attrs =
+        AttrList { bitmap_count: 5, reserved: 0, common: 0, volume: 0x80042000, directory: 0, file: 0, fork: 0 };
+    let mut record = [0; 128];
+    let mount = mount_of_full(guest.to_bytes());
+    // SAFETY: the host root supplies directory metadata only. Both output buffers are local.
+    let stat = statfs64_full(&mount, &unsafe { zeroed() });
+    assert_eq!(unsafe { do_getattrlist(c"/", guest, &attrs, &mut record, 0, -1, None) }, Sys::ok(0));
+    let start = 4 + u32::from_ne_bytes(record[4..8].try_into().unwrap()) as usize;
+    let len = u32::from_ne_bytes(record[8..12].try_into().unwrap()) as usize;
+    let name = CStr::from_bytes_with_nul(&record[start..start + len]).unwrap();
+    (cbuf(&stat.mntfromname).to_bytes().to_vec(), name.to_bytes().to_vec(), record[12..28].try_into().unwrap())
+}
+
 unsafe fn do_getattrlist(
     host_path: &CStr,
     guest: &CStr,
@@ -3673,6 +3690,9 @@ unsafe fn do_getattrlist(
                     b"Macintosh HD\0"
                 } else if macos && mnt.fsid == MAC_HARDWARE.fsid {
                     b"Hardware\0"
+                } else if macos && mnt.from_cstr() == MAC_MOUNTS[3].from {
+                    // The OS cryptex lives on the same Preboot volume.
+                    b"Preboot\0"
                 } else if macos && mnt.fsid == casefold::FSID {
                     mnt.on_cstr().to_bytes_with_nul().rsplit(|&b| b == b'/').next().unwrap()
                 } else if mnt.fsid == UPDATE.fsid {
@@ -3712,8 +3732,13 @@ unsafe fn do_getattrlist(
                     o.words(&[fmt, interfaces, 0, 0, u32::MAX, u32::MAX, 0, 0]);
                 }
                 0x40000 => {
-                    let mut uuid = [0; 16];
-                    uuid[0] = mnt.fsid as u8;
+                    let mut fallback = [0; 16];
+                    fallback[0] = mnt.fsid as u8;
+                    let uuid = if macos && !mnt.attached && mnt.kind == c"apfs" {
+                        crate::iokit::apfs_volume_uuid(mnt.from_cstr()).unwrap_or(fallback)
+                    } else {
+                        fallback
+                    };
                     o.put(&uuid);
                 }
                 0x100000 => o.reference(b"apfs\0"),

@@ -7646,14 +7646,26 @@ fn apfs_group(nodes: &[Node], container: &Node, input: &[u8], output: &mut [u8])
 
 /// Only the synthetic volumes present in the boot registry can answer
 /// DiskArbitration's metadata probes. External images use their own tools.
-pub(crate) fn apfs_volume(bsd: &str) -> Option<(String, String)> {
+fn apfs_metadata(bsd: &[u8]) -> Option<(&'static [u8], &'static [u8])> {
     load();
     let n = g_nodes().iter().find(|n| {
-        n.cls == b"AppleAPFSVolume"
-            && n.props.get(b"BSD Name").is_some_and(|v| v.t == T::kString && v.s == bsd.as_bytes())
+        n.cls == b"AppleAPFSVolume" && n.props.get(b"BSD Name").is_some_and(|v| v.t == T::kString && v.s == bsd)
     })?;
     let uuid = n.props.get(b"UUID").filter(|v| v.t == T::kString).map_or(&[][..], |v| v.s.as_slice());
-    Some((String::from_utf8_lossy(&n.name).into_owned(), String::from_utf8_lossy(uuid).into_owned()))
+    Some((&n.name, uuid))
+}
+
+pub(crate) fn apfs_volume(bsd: &str) -> Option<(String, String)> {
+    let (name, uuid) = apfs_metadata(bsd.as_bytes())?;
+    Some((String::from_utf8_lossy(name).into_owned(), String::from_utf8_lossy(uuid).into_owned()))
+}
+
+/// ATTR_VOL_UUID is the binary form of the same volume ID as apfs.util -k.
+/// A volume group ID would collapse System and Data into a single volume.
+pub(crate) fn apfs_volume_uuid(source: &CStr) -> Option<[u8; 16]> {
+    let (_, uuid) = apfs_metadata(source.to_bytes().strip_prefix(b"/dev/")?)?;
+    let mut bytes = [0; 16];
+    crate::device_id::parse_uuid(uuid, &mut bytes, &mut [0; 37]).then_some(bytes)
 }
 
 /// The sealed Mac System volume, independent of the session identifier.
@@ -9787,6 +9799,73 @@ mod tests {
         assert_eq!(apfs_group(&nodes, &nodes[0], &input, &mut output), Err(kIOReturnNotFound));
         assert_eq!(apfs_group(&nodes, &nodes[0], &input[..16], &mut output), Err(kIOReturnBadArgument));
         assert_eq!(apfs_group(&nodes, &nodes[0], &input, &mut output[..107]), Err(kIOReturnBadArgument));
+    }
+
+    #[test]
+    fn macos_disk_discovery_agrees_with_volume_attributes() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::darwin::g_macos_ssv.store(true, Ordering::Relaxed);
+        // The System and Data UUIDs from fwprep plus two locally assigned IDs.
+        let volumes = [
+            ("disk1s1", "Macintosh HD", "DAC03225-0000-4000-8000-00000000DA74", 4),
+            ("disk1s2", "Data", "DAC03525-0000-4000-8000-00000000DF2D", 5),
+            ("disk1s3", "Preboot", "11223344-5566-4788-99aa-bbccddeeff00", 6),
+            ("disk2s3", "Hardware", "12345678-9abc-4def-8123-456789abcdef", 12),
+        ];
+        load_registry_once(|| {
+            for (bsd, name, uuid, minor) in volumes {
+                let mut n = Node {
+                    cls: b"AppleAPFSVolume".to_vec(),
+                    chain: chain(&[b"IOMedia", b"IOStorage", b"IOService"]),
+                    name: name.as_bytes().to_vec(),
+                    planes: 1,
+                    ..Node::default()
+                };
+                set_prop(&mut n.props, b"BSD Name", vstr(bsd.as_bytes()));
+                set_prop(&mut n.props, b"BSD Major", make_num(1, 32));
+                set_prop(&mut n.props, b"BSD Minor", make_num(minor, 32));
+                set_prop(&mut n.props, b"UUID", vstr(uuid.as_bytes()));
+                building_nodes().push(n);
+            }
+        });
+        let mut query = Value::default();
+        set_prop(&mut query, b"IOProviderClass", vstr(b"IOMedia"));
+        assert_eq!(match_all(&query).len(), volumes.len());
+        assert_eq!(apfs_volume_uuid(c"/dev/disk1s1s1"), None);
+        assert_eq!(apfs_volume_uuid(c"/Users/darwin/folded"), None);
+        assert_eq!(boot_volume_uuid().unwrap().to_bytes(), volumes[0].2.as_bytes());
+        for (path, index) in [
+            (c"/", 0),
+            (c"/System/Volumes/Data", 1),
+            (c"/Users/darwin", 1),
+            (c"/System/Volumes/Preboot", 2),
+            (c"/System/Cryptexes/OS", 2),
+            (c"/System/Volumes/Hardware", 3),
+        ] {
+            let (bsd, name, uuid, minor) = volumes[index];
+            let (source, label, id) = crate::bsd_fs::test_mac_volume(path);
+            assert_eq!(source, format!("/dev/{bsd}").as_bytes());
+            set_prop(&mut query, b"IOBSDName", vstr(bsd.as_bytes()));
+            assert_eq!(match_all(&query), [index as i32]);
+            let raw = std::ffi::CString::new(format!("r{bsd}")).unwrap();
+            let mut rdev = 0;
+            let mut is_raw = false;
+            assert!(disk_node(&raw, &mut is_raw, &mut rdev) && is_raw);
+            assert_eq!(rdev, (1 << 24) | minor as u32);
+            assert_eq!(apfs_volume(bsd), Some((name.into(), uuid.into())));
+            let raw_path = std::ffi::CString::new(format!("/dev/r{bsd}")).unwrap();
+            for (exe, flag) in [(c"apfs.util", c"-p"), (c"apfs.util", c"-k"), (c"fsck_apfs", c"-q")] {
+                let args = [exe.as_ptr(), flag.as_ptr(), raw_path.as_ptr(), core::ptr::null()];
+                let req = crate::diskimage::plan_exec(exe, &args).unwrap();
+                assert_eq!(req.target.as_deref(), Some(bsd));
+            }
+            let mut expected = [0; 16];
+            assert!(crate::device_id::parse_uuid(uuid.as_bytes(), &mut expected, &mut [0; 37]));
+            assert_eq!(label, name.as_bytes(), "{path:?}");
+            assert_eq!(id, expected, "{path:?}");
+        }
     }
 
     #[test]
