@@ -121,7 +121,8 @@ public final class Preflight extends Activity {
         text(recovery, "Return to One UI", 19, WHITE).setTypeface(Typeface.DEFAULT_BOLD);
         text(recovery,
             "Hold both volume keys for 3 seconds. If the tablet stays frozen, hold the Side key and Volume "
-                + "Down for at least 7 seconds to restart. Unsaved work may be lost.",
+                + "Down for at least 7 seconds to restart. Unsaved work may be lost. If finger touch fails "
+                + "in One UI, restart with the S Pen or keyboard and stop testing.",
             15, DIM);
         LinearLayout tools = panel(body);
         text(tools, "Device report", 19, WHITE).setTypeface(Typeface.DEFAULT_BOLD);
@@ -144,8 +145,8 @@ public final class Preflight extends Activity {
                 append(i.getName());
         }
         remove = button(body, "Remove FE runtime and guest", CARD, AMBER, () -> confirm(Step.REMOVE));
-        text(body, "Built on OneiOS, OneOS and iDroid   ·   FE 5", 13, DIM);
-        show("Experimental direct touch and S Pen. App launches still need testing.");
+        text(body, "Built on OneiOS, OneOS and iDroid   ·   FE 6", 13, DIM);
+        show("Check finger touch in One UI first. Desktop services and apps may still crash.");
     }
     private void append(String line) {
         history.append(line).append('\n');
@@ -214,26 +215,45 @@ public final class Preflight extends Activity {
         ack.setText(boot ? "I saved my work and verified both volume keys."
                          : "I have backed up any guest data I need.");
         ack.setPadding(dp(8), dp(12), dp(14), dp(12));
+        LinearLayout checks = new LinearLayout(this);
+        checks.setOrientation(LinearLayout.VERTICAL);
+        checks.setPadding(dp(20), 0, dp(20), 0);
+        Button finger = button(checks, "Tap here with a finger to test touch", BLUE, INK, () -> {});
+        finger.setVisibility(boot ? View.VISIBLE : View.GONE);
+        checks.addView(ack);
+        // A new physical finger tap is required for each switch. Pen and mouse
+        // remain available for recovery, reports and all non-takeover actions.
+        boolean[] touchPassed = { !boot };
         AlertDialog d =
             new AlertDialog.Builder(this)
                 .setTitle(boot ? "Stop One UI and switch?" : "Delete this FE installation?")
-                .setMessage(boot ? "This untested takeover stops Android services. A black screen or restart "
-                            + "is possible. Hold both volume keys together for 3 seconds to return. "
+                .setMessage(boot ? "FE 5 caused a reported loss of finger touch in One UI until restart. "
+                            + "FE 6 is unverified. Hold both volume keys for 3 seconds to return. "
                             + "If frozen, hold Side and Volume Down for at least 7 seconds."
                                  : "This permanently deletes the FE runtime, macOS installation, guest data, "
                             + "downloads and logs. Only continue after returning to One UI.")
-                .setView(ack)
+                .setView(checks)
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton(boot ? "Start takeover" : "Delete FE data",
                     (dlg, i) -> {
-                        if (ack.isChecked() && (!boot || next == Step.BOOT))
+                        if (touchPassed[0] && ack.isChecked() && (!boot || next == Step.BOOT))
                             start(action);
                     })
                 .create();
         d.show();
         d.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+        finger.setOnTouchListener((v, e) -> {
+            if (e.getActionMasked() == MotionEvent.ACTION_DOWN && e.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
+                && e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER && e.getDevice() != null
+                && !e.getDevice().isExternal() && !e.getDevice().isVirtual()) {
+                touchPassed[0] = true;
+                finger.setText("Finger touch detected in One UI");
+                d.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(ack.isChecked());
+            }
+            return false;
+        });
         ack.setOnCheckedChangeListener(
-            (v, checked) -> d.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(checked));
+            (v, checked) -> d.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(checked && touchPassed[0]));
     }
     private void start(Step action) {
         if (!eligible || !ACTIVE.compareAndSet(false, true))

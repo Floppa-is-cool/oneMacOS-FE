@@ -15,6 +15,7 @@ final class Stage implements AutoCloseable {
     private static final String FE2_LIST = "00109af111ac4eb12cc53ca84d1d1a108ffafab5ff58ce33b3a22bf7e93f40cf";
     private static final String FE3_LIST = "cf3686e02f58d537fc64b19646554b78e5ed33a3575a130d400f228a7fd27d04";
     private static final String FE4_LIST = "8915aaf117b20413276f352acd64aac6164239b4b7b2827cdcd90c7bf1acfe9e";
+    private static final String FE5_LIST = "638128d3e961ea0751b0f68fa67cf71cd555486bcb762ba841963e193fd09b04";
     private static final String ROOT =
         "set -eu\numask 077\n[ \"$(id -u)\" = 0 ] || { echo 'Temporary root required'; exit 2; }\n"
         + "[ \"$(getprop ro.product.model):$(getprop ro.product.device)\" = SM-X520:gts10fewifi ] || exit 2\n"
@@ -126,7 +127,7 @@ final class Stage implements AutoCloseable {
     private String run(String script, String expected) throws Exception {
         return run(script, Collections.emptyList(), expected);
     }
-    // FE 2 through FE 4 used the same root helper and switch. Verify before changing either marker.
+    // FE 2 through FE 5 used the same root helper and switch. Verify before changing either marker.
     // The existing installer replaces runtime/ only. Never remove the guest or scratch directory.
     private String upgrade(String priorList) {
         return "if [ -f .fe-owner ] && [ ! -L .fe-owner ] && [ \"$(cat .fe-owner)\" = " + priorList
@@ -146,7 +147,7 @@ final class Stage implements AutoCloseable {
         String status = run(ROOT + "if [ ! -e \"$s\" ] && [ ! -L \"$s\" ]; then\n"
                 + " if pidof xnuhost ikernel >/dev/null; then exit 2; fi\n"
                 + " mkdir -m 700 \"$s\"\n" + ENTER + " echo " + Pins.LIST + " > .fe-owner\nfi\n" + ENTER
-                + IDLE + upgrade(FE2_LIST) + upgrade(FE3_LIST) + upgrade(FE4_LIST) + OWN
+                + IDLE + upgrade(FE2_LIST) + upgrade(FE3_LIST) + upgrade(FE4_LIST) + upgrade(FE5_LIST) + OWN
                 + "if [ -e .fe-installed ]; then echo '@@INSTALLED'; fi\necho '@@STAGE'",
             "@@STAGE");
         if (status.contains("@@INSTALLED\n")) {
@@ -172,7 +173,7 @@ final class Stage implements AutoCloseable {
             payload.add(path);
         }
         cmd.append("sh " + H + " finish runtime " + files.size()
-            + " 0.1.125-fe5 1 bin/xnuhost 1 0 none none none </dev/null\n"
+            + " 0.1.125-fe6 1 bin/xnuhost 1 0 none none none </dev/null\n"
             + verify("runtime.sha256", Pins.LIST) + verify("oneios_switch.sh", Pins.SWITCH)
             + "cp runtime/lib/x520.conf config/xnuhost.conf\nchmod 600 config/xnuhost.conf\n"
             + "touch .fe-installed\necho '@@RUNTIME'");
@@ -196,12 +197,16 @@ final class Stage implements AutoCloseable {
             throw new IOException("Incomplete hardware or macOS evidence");
     }
     void switchAfterConfirmation() throws Exception {
-        run(paired + IDLE + "sh " + H + " switch 5 1 takeover ikernel-metal", "@@OK switch");
+        run(paired + IDLE + "sh " + H + " switch 6 1 takeover ikernel-metal", "@@OK switch");
     }
     void logs() throws Exception {
         // The latest host log stays in session/ until the next switch. Keep startup and
         // recent failures separately so frame timing messages cannot bury launch evidence.
-        run(paired + "[ ! -L session ] || exit 2\nfor f in switch.log session/xnuhost.log return.log; do\n"
+        // The guest cache is mapped at the recorded addresses. Use the paired tool
+        // in read-only mode. Only bounded hex values go to stdin, never to the shell.
+        run(paired + IDLE + "[ ! -L runtime ] && [ ! -L runtime/bin ] || exit 2\n"
+                + verify("runtime/bin/oneios-tool", Objects.requireNonNull(files.get("bin/oneios-tool")))
+                + "[ ! -L session ] || exit 2\nfor f in switch.log session/xnuhost.log return.log; do\n"
                 + (" if [ -f \"$f\" ] && [ ! -L \"$f\" ]; then echo \"$f\"; tail -n 40 \"$f\"; "
                     + "fi\ndone\n")
                 + "f=session/xnuhost.log\nif [ -f \"$f\" ] && [ ! -L \"$f\" ]; then\n"
@@ -215,15 +220,45 @@ final class Stage implements AutoCloseable {
                 + "'oneios inner: cgroup .*memory.swap|ikernel: (input .+ touch|input: (no touchscreen|touch rotate)"
                 + "|pen: (/dev/input|off))|brightness: (touch|pen):' | head -n 10 | cut -c1-320\n"
                 + " recent() { tail -c 16777216 \"$f\" | LC_ALL=C tr -d '\\000'; }\n"
-                + " echo 'Desktop and application starts'\n"
+                + " early() { head -c 16777216 \"$f\" | LC_ALL=C tr -d '\\000'; }\n"
+                + " echo 'Desktop starts'\n"
                 + " recent | LC_ALL=C grep -E 'ikernel: (enter_image|posix_spawn) .*/(Finder|Dock|WindowServer"
-                + "|MenuBarAgent|WallpaperAgent|SystemUIServer|Wallpaper|WallpaperImageExtension|lsd"
-                + "|TextEdit|Calculator|Safari|System Settings|Terminal|Preview)( |$)' | tail -n 14 | cut -c1-240\n"
+                + "|MenuBarAgent|WallpaperAgent|SystemUIServer|Wallpaper|WallpaperImageExtension|lsd)( |$)'"
+                + " | tail -n 8 | cut -c1-240\n"
+                + " echo 'Application starts'\n"
+                + " recent | LC_ALL=C grep -E 'ikernel: (enter_image|posix_spawn) .*/"
+                + "(TextEdit|Calculator|Safari|System Settings|Terminal|Preview)( |$)' | tail -n 10 | cut -c1-240\n"
+                + " echo 'First named faults'\n"
+                + " early | LC_ALL=C grep -E 'ikernel: (guest .*pid [0-9]+.*signal [0-9]|host fault|fatal:|os_fault_with_payload)"
+                + "|VK_ERROR_|device lost|GPU fault' | head -n 8 | cut -c1-320\n"
                 + " echo 'Guest faults and memory pressure'\n"
                 + " recent | LC_ALL=C grep -E 'ikernel: (jetsam:|out of memory|fatal:|guest .*signal [0-9]"
                 + "|host fault|os_fault_with_payload)|VK_ERROR_|device lost|GPU fault' | tail -n 10 | cut -c1-240\n"
+                + " echo 'App exits and faults'\n"
+                + " recent | LC_ALL=C grep -E 'ikernel: (pid [0-9]+ .*exits, status|guest .*pid [0-9]+.*signal [0-9])' | LC_ALL=C grep -E '/(Finder|TextEdit|Calculator|Safari|System Settings|Terminal|Preview)( |[)])' | tail -n 10 | cut -c1-320\n"
+                + " echo 'Desktop exits'\n"
+                + " recent | LC_ALL=C grep -E 'ikernel: pid [0-9]+ .*/(WallpaperAgent|MenuBarAgent|ControlCenter|filecoordinationd)[)] exits, status' | tail -n 8 | cut -c1-300\n"
+                + " echo 'Guest fault locations'\n"
+                + " faults() { LC_ALL=C grep -E 'ikernel: guest .*pid [0-9]+.*signal [0-9]' | cut -c1-480; }\n"
+                + " focus() { faults | LC_ALL=C grep -E '/(Finder|TextEdit|Calculator|Safari|System Settings|Terminal|Preview|WallpaperAgent|MenuBarAgent|ControlCenter|filecoordinationd) pid '; }\n"
+                + " { early | focus | head -n 8; recent | focus | tail -n 8; } | LC_ALL=C sort -u | cut -c1-320\n"
+                + " addresses() { LC_ALL=C grep -oE '(pc|lr) 0x[0-9a-fA-F]{8,16}([ ]|$)' | cut -d' ' -f2; }\n"
+                + " addrs=$( { early | focus | addresses | head -n 32; recent | focus | addresses | tail -n 32; early | faults | addresses | head -n 16; } | LC_ALL=C sort -u | head -n 32 )\n"
+                + " if [ -n \"$addrs\" ]; then\n"
+                + "  root=\"$PWD/ikernel-macos-root\"\n"
+                + "  cache=\n"
+                + "  for rel in System/Cryptexes/OS/System/Library/Caches/com.apple.dyld System/Cryptexes/OS/System/Library/dyld System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld System/Library/Caches/com.apple.dyld; do\n"
+                + "   dir=$(readlink -f \"$root/$rel\" 2>/dev/null) || continue\n"
+                + "   case \"$dir\" in \"$root\"/*) ;; *) continue;; esac\n"
+                + "   if [ -f \"$dir/dyld_shared_cache_arm64e\" ] && [ ! -L \"$dir/dyld_shared_cache_arm64e\" ]; then cache=\"$dir\"; break; fi\n"
+                + "  done\n"
+                + "  echo 'Shared cache symbols'\n"
+                + "  if [ -n \"$cache\" ] && [ ! -L \"$root\" ]; then\n"
+                + "   printf '%s\\n' \"$addrs\" | runtime/bin/oneios-tool sym --no-index --dsc \"$cache\" --slide 0 --stdin 2>&1 | head -n 34 | cut -c1-240\n"
+                + "  else echo 'Guest cache unavailable'; fi\n"
+                + " fi\n"
                 + " echo 'First input events'\n"
-                + " recent | LC_ALL=C grep -E 'ikernel: (input: first touch|pen: first pointer)' | head -n 2 | cut -c1-160\n"
+                + " early | LC_ALL=C grep -E 'ikernel: (input: first (touch|contact)|pen: first pointer)' | head -n 3 | cut -c1-160\n"
                 + "fi\necho '@@LOGS'",
             "@@LOGS");
     }

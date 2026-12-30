@@ -2326,7 +2326,7 @@ fn release_task(status: c_int) {
     // Before the parent sees the exit. Siblings asleep in semop find the process ending and take nothing.
     crate::sysv_sem::release(pid);
     crate::sysv_shm::release(pid);
-    if pid == 1 || log_on(Log::kLoad) {
+    if pid == 1 || log_on(Log::kLoad) || log_on(Log::kLaunch) {
         logf!("ikernel: pid %d (%s) exits, status %#x", pid, path_ptr, status);
     }
     // SAFETY: lock guards procs; wake_all wakes waiters on events.
