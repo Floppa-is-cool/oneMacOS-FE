@@ -44,7 +44,7 @@ use super::pen_link::{PenConfig, PenMode, PenReader};
 use super::scanout_link::ScanoutReceiver;
 use super::sensors::{Rates, Sensors};
 use super::thermal_link::{AlsCallback, Environment, ReturnCallback, ThermalAlsLink, ThermalConfig};
-use super::touch::{Reader, WakePolicy};
+use super::touch::{InputDevices, Reader, WakePolicy};
 use super::unixlink::{self, Watch};
 use super::wire::{self, TorchRequest, TorchStatus};
 
@@ -371,6 +371,10 @@ impl Bridge {
     /// scanout listener (`@oneios-scanout`, bound before the GPU host starts), and the watch on the scratch folder.
     /// Before ikernel and the GPU host start, so their sockets are not missed.
     pub fn start_devices(&self) {
+        // On the FE, open input before the wireless HALs can delay startup
+        // past the launcher's passive hold.
+        let rim = super::touch::Rim::from_mm(self.paths.touch_rim_mm, self.paths.touch_panel_height_mm);
+        let early_input = self.paths.passive_digitizers.then(|| InputDevices::open(self.paths.touch_wake, rim, true));
         let fe_session = if self.paths.scratch == "/data/ikernel-macos-scratch" {
             super::net_uplink::FeSession::connect()
         } else {
@@ -476,9 +480,9 @@ impl Bridge {
                 }
             }
         });
-        let rim = super::touch::Rim::from_mm(self.paths.touch_rim_mm, self.paths.touch_panel_height_mm);
+        let input = early_input.unwrap_or_else(|| InputDevices::open(self.paths.touch_wake, rim, false));
         *self.input.lock().unwrap_or_else(|e| e.into_inner()) =
-            Reader::start(self.panel.clone(), on_power_key, boost.clone(), self.paths.touch_wake, rim);
+            Reader::start(self.panel.clone(), on_power_key, boost.clone(), self.paths.touch_wake, input);
         if let Some(session) = fe_session {
             session.finish(self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()).as_ref());
         }

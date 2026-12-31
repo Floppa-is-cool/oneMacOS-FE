@@ -300,6 +300,7 @@ final class Stage implements AutoCloseable {
                 + "|wifi control: (join done: associated|DHCP lease( refused| [0-9]+s)|link down|join failed(: status [0-9]+ code [0-9]+)?|join could not start(: errno [0-9]+)?|join: no result in [0-9]+ s)"
                 + "|bt: (listening|cannot listen|off|guest client connected(; controller ready)?|init ok|HCI open failed|controller did not become ready)"
                 + "|input: first (touch frame from /dev/input/event[0-9]+ sent to guest|contact detected on /dev/input/event[0-9]+( via slot query)?)"
+                + "|input: touchscreen reconnected on /dev/input/event[0-9]+"
                 + "|input /dev/input/event[0-9]+ is gone|pen: first pointer frame sent to guest)' | head -n 64\n"
                 + " echo 'Recent frame timings in order'\n"
                 + " recent | LC_ALL=C grep -oE '(peak gap ended us [0-9]+, )?GPU presents [0-9]+ attempted [0-9]+ ok [0-9]+ failed, IDFB [0-9]+ publications, [0-9]+ coalesced, queue [0-9]+ max-us, present [0-9]+ max-us, SwapBegin [0-9]+ paced [0-9]+ timed out, SwapEnd [0-9]+ >12[.]5ms, [0-9]+ max-us"

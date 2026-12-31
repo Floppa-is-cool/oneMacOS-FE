@@ -549,6 +549,13 @@ impl Touch {
         }
     }
 
+    fn disconnect(&mut self, ns: u64) -> &[u8] {
+        for slot in &mut self.slots {
+            slot.id = -1;
+        }
+        self.frame(ns)
+    }
+
     fn frame(&mut self, ns: u64) -> &[u8] {
         // iOS touch follows the angle set in the session (the OneiOS app's Touch rotation); one atomic load a frame.
         let live = LIVE_ROTATE.load(Ordering::Acquire);
@@ -676,6 +683,14 @@ impl AodTaps {
         }
         if !send(frame) {
             *self = Self::Idle;
+            // A down sent before the guest link came up must not suppress
+            // a stationary contact on the next report.
+            if matches!(touch.mode, TouchWireMode::TouchMouse { .. }) {
+                touch.pointer_slot = None;
+                for slot in &mut touch.slots {
+                    slot.sent_id = -1;
+                }
+            }
             return false;
         }
         if let Some(id) = marker {
@@ -983,7 +998,7 @@ struct ScannedDevice {
     protocol: MtProtocol,
 }
 
-fn open_devices(policy: WakePolicy, rim: Option<Rim>) -> Vec<Device> {
+fn open_devices(policy: WakePolicy, rim: Option<Rim>, native_only: bool) -> Vec<Device> {
     let mut scanned: Vec<ScannedDevice> = Vec::new();
     let mut mt_candidates: Vec<MtCandidate> = Vec::new();
     for i in 0..MAX_EVENT_DEVS {
@@ -994,6 +1009,9 @@ fn open_devices(policy: WakePolicy, rim: Option<Rim>) -> Vec<Device> {
         evdev::bits(raw, EV_KEY, &mut key);
         let direct = evdev::props(raw, &mut props) && evdev::bit(&props, INPUT_PROP_DIRECT as usize);
         let name = evdev::name(raw, 63).unwrap_or_default();
+        if native_only && name != "sec_touchscreen" {
+            continue;
+        }
         let mt = evdev::bit(&abs, ABS_MT_POSITION_X as usize) && evdev::bit(&abs, ABS_MT_POSITION_Y as usize);
         let stylus = is_stylus_device(&key);
         let keys = is_side_key_device(&key);
@@ -1099,6 +1117,50 @@ fn open_devices(policy: WakePolicy, rim: Option<Rim>) -> Vec<Device> {
     out
 }
 
+fn input_watch(path: &std::ffi::CStr) -> Option<OwnedFd> {
+    // SAFETY: fresh nonblocking descriptor and a NUL-terminated directory name.
+    unsafe {
+        let fd = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
+        if fd < 0 {
+            return None;
+        }
+        let watch = OwnedFd::from_raw_fd(fd);
+        let mask = libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_ATTRIB;
+        (libc::inotify_add_watch(fd, path.as_ptr(), mask) >= 0).then_some(watch)
+    }
+}
+
+pub(super) struct InputDevices {
+    devices: Vec<Device>,
+    watch: Option<OwnedFd>,
+    fe: bool,
+}
+
+impl InputDevices {
+    pub(super) fn open(policy: WakePolicy, rim: Option<Rim>, fe: bool) -> Self {
+        // Arm before discovery so node changes during Android teardown are queued.
+        let watch = if fe { input_watch(c"/dev/input") } else { None };
+        let devices = open_devices(policy, rim, false);
+        Self { devices, watch, fe }
+    }
+
+    fn reconnect(&mut self, refresh: bool, open: impl FnOnce() -> Option<Device>) -> bool {
+        let current = self.devices.iter().position(|d| d.touch.is_some());
+        if !self.fe || (current.is_some() && !refresh) {
+            return false;
+        }
+        let Some(device) = open() else { return false };
+        logi!("ikernel: input: touchscreen reconnected on {}", device.path);
+        // A failed refresh must leave the existing reader and side keys intact.
+        if let Some(i) = current {
+            self.devices[i] = device;
+        } else {
+            self.devices.push(device);
+        }
+        true
+    }
+}
+
 /// The reader: its thread and its stop.
 pub struct Reader {
     stop: OwnedFd,
@@ -1108,19 +1170,18 @@ pub struct Reader {
 
 impl Reader {
     /// Starts the reader; None when no device was found or no thread could be made.
-    pub fn start(
+    pub(super) fn start(
         panel: Arc<Panel>,
         on_power_key: Box<dyn Fn(bool) + Send + Sync>,
         boost: Option<Arc<KgslBoost>>,
         policy: WakePolicy,
-        rim: Option<Rim>,
+        input: InputDevices,
     ) -> Option<Reader> {
-        let devices = open_devices(policy, rim);
-        if devices.is_empty() {
+        if input.devices.is_empty() && input.watch.is_none() {
             logi!("ikernel: input: no touchscreen or side key under /dev/input");
             return None;
         }
-        let dt2w_enabled = devices.iter().any(|device| device.native_wake);
+        let dt2w_enabled = input.devices.iter().any(|device| device.native_wake);
         // SAFETY: a new eventfd.
         let efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
         if efd < 0 {
@@ -1132,7 +1193,7 @@ impl Reader {
         let stop_raw = stop.as_raw_fd();
         let thread = std::thread::Builder::new()
             .name("xh-ik-input".into())
-            .spawn(move || read_main(devices, stop_raw, panel, on_power_key, boost, policy))
+            .spawn(move || read_main(input, stop_raw, panel, on_power_key, boost, policy))
             .map_err(|e| loge!("ikernel: input thread: {}", e))
             .ok()?;
         Some(Reader { stop, thread: Some(thread), dt2w_enabled })
@@ -1352,9 +1413,12 @@ pub(crate) fn boost_input_thread() {
     }
 }
 
-fn rebuild_pollfds(devices: &[Device], stop: RawFd, fds: &mut Vec<libc::pollfd>) {
+fn rebuild_pollfds(input: &InputDevices, stop: RawFd, fds: &mut Vec<libc::pollfd>) {
     fds.clear();
-    fds.extend(devices.iter().map(|d| libc::pollfd { fd: d.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 }));
+    fds.extend(input.devices.iter().map(|d| libc::pollfd { fd: d.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 }));
+    if let Some(watch) = &input.watch {
+        fds.push(libc::pollfd { fd: watch.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+    }
     fds.push(libc::pollfd { fd: stop, events: libc::POLLIN, revents: 0 });
 }
 
@@ -1379,7 +1443,7 @@ impl DisplayKey {
 }
 
 fn read_main(
-    mut devices: Vec<Device>,
+    mut input: InputDevices,
     stop: RawFd,
     panel: Arc<Panel>,
     on_power_key: Box<dyn Fn(bool) + Send + Sync>,
@@ -1387,7 +1451,7 @@ fn read_main(
     policy: WakePolicy,
 ) {
     boost_input_thread();
-    let mut wake = WakeGesture::new(devices.iter().any(|d| d.native_wake));
+    let mut wake = WakeGesture::new(input.devices.iter().any(|d| d.native_wake));
     let mut taps = AodTaps::Idle;
     // Once per session: the first touch frame iOS was sent (a report without it: no contact reached xnuhost).
     let mut first_contact = true;
@@ -1395,8 +1459,8 @@ fn read_main(
     let direct_mouse = matches!(active_wire_mode(), TouchWireMode::TouchMouse { .. });
     let mut key = DisplayKey::default();
     let mut events = [InputEvent::default(); 64];
-    let mut fds = Vec::with_capacity(devices.len() + 1);
-    rebuild_pollfds(&devices, stop, &mut fds);
+    let mut fds = Vec::with_capacity(input.devices.len() + 2);
+    rebuild_pollfds(&input, stop, &mut fds);
     loop {
         for p in &mut fds {
             p.revents = 0;
@@ -1413,7 +1477,9 @@ fn read_main(
         if fds.last().is_some_and(|p| p.revents != 0) {
             return;
         }
+        let devices = &mut input.devices;
         let mut gone = Vec::new();
+        let mut backlight_wake = false;
         for (i, p) in fds[..devices.len()].iter().enumerate() {
             if p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
                 gone.push(i);
@@ -1434,6 +1500,7 @@ fn read_main(
                             continue;
                         }
                         if key.press(raw, e.code, e.value, xh_core::time::monotonic_ns() as i64) {
+                            backlight_wake = brightness::display_power() != DisplayPower::On;
                             on_power_key(true);
                         }
                         if e.code == KEY_POWER {
@@ -1523,12 +1590,45 @@ fn read_main(
                 }
             }
         }
-        if !gone.is_empty() {
-            for i in gone.into_iter().rev() {
-                logi!("ikernel: input {} is gone", devices[i].path);
-                devices.remove(i);
+        let mut changed = !gone.is_empty();
+        let mut rescan = changed;
+        if let Some(watch) = &input.watch {
+            let events = fds[devices.len()].revents;
+            if events & libc::POLLIN != 0 {
+                // Recheck identity and capabilities on the new descriptor.
+                let mut buf = [0u8; 4096];
+                // SAFETY: writable buffer and a live, nonblocking watch.
+                let n = unsafe { libc::read(watch.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                rescan |= n > 0;
             }
-            rebuild_pollfds(&devices, stop, &mut fds);
+            if events & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                input.watch = None;
+                changed = true;
+            }
+        }
+        for i in gone.into_iter().rev() {
+            let mut lost = devices.remove(i);
+            logi!("ikernel: input {} is gone", lost.path);
+            if input.fe {
+                if let Some(t) = lost.touch.as_mut() {
+                    taps = AodTaps::Idle;
+                    let release = t.disconnect(xh_core::time::monotonic_ns());
+                    if !release.is_empty() {
+                        panel.send(release);
+                    }
+                }
+            }
+        }
+        // Some takeovers leave a quiet fd without a hangup. A short Side
+        // wake gives us a fresh open after Android has finished exiting.
+        // Do not interrupt a finger or reset a working session.
+        let refresh = backlight_wake && first_contact && first_touch;
+        if rescan || refresh {
+            changed |=
+                input.reconnect(refresh, || open_devices(policy, None, true).into_iter().find(|d| d.touch.is_some()));
+        }
+        if changed {
+            rebuild_pollfds(&input, stop, &mut fds);
         }
     }
 }
@@ -2171,6 +2271,82 @@ pub(crate) mod tests {
         assert!(!accept_touch_device("sec_e-pen", false, false, true));
         assert!(!accept_touch_device("sec_e-pen", false, false, false));
         assert!(!native_wake_source(true, false, "sec_e-pen", &keys));
+    }
+
+    #[test]
+    fn x520_stationary_contact_retries_after_panel_start_and_disconnect_releases_drag() {
+        let axis = Axis { min: 0, max: 1000 };
+        let mut t = Touch::with_mode(axis, axis, None, TouchWireMode::TouchMouse { rotate_deg: 90 });
+        let mut taps = AodTaps::Idle;
+        let report = ev(EV_SYN, SYN_REPORT, 0);
+        let mut none = || None;
+        t.event(&ev(EV_ABS, ABS_MT_SLOT, 4), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 12), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_X, 250), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 500), &mut none);
+        let mut sent = Vec::new();
+        for connected in [false, true, true] {
+            taps.forward(&mut t, &report, false, &mut none, |bytes| {
+                sent.push(records(bytes)[1]);
+                connected
+            });
+        }
+        assert_eq!(sent, [wire::ClientMsg::Pointer { buttons: 1, absolute: true, x: 0.5, y: 0.25 }; 2]);
+        assert_eq!(
+            records(t.disconnect(10))[1],
+            wire::ClientMsg::Pointer { buttons: 0, absolute: true, x: 0.5, y: 0.25 }
+        );
+        assert!(t.disconnect(11).is_empty());
+    }
+
+    #[test]
+    fn x520_reconnect_keeps_side_keys_and_never_opens_a_duplicate_reader() {
+        let device = |touch| Device {
+            path: "/dev/input/event7".into(),
+            fd: std::fs::File::open("/dev/null").unwrap().into(),
+            touch,
+            native_wake: false,
+        };
+        let mut input = InputDevices { devices: vec![device(None)], watch: None, fe: false };
+        let key = input.devices[0].fd.as_raw_fd();
+        assert!(!input.reconnect(true, || panic!("other profiles keep their original reader")));
+        input.fe = true;
+        assert!(!input.reconnect(false, || None));
+        let axis = Axis { min: 0, max: 1000 };
+        let open = || Some(device(Some(Touch::new(axis, axis))));
+        assert!(input.reconnect(false, open));
+        assert!(!input.reconnect(false, || panic!("already connected")));
+        let old = input.devices[1].fd.as_raw_fd();
+        assert!(!input.reconnect(true, || None));
+        assert_eq!(input.devices[1].fd.as_raw_fd(), old);
+        assert!(input.reconnect(true, open));
+        assert_ne!(input.devices[1].fd.as_raw_fd(), old);
+        let mut fds = Vec::new();
+        rebuild_pollfds(&input, -1, &mut fds);
+        assert_eq!(fds.len(), 3);
+        assert_eq!(fds[0].fd, key);
+        assert_eq!(fds[1].fd, input.devices[1].fd.as_raw_fd());
+        assert_eq!(fds[2].fd, -1);
+    }
+
+    #[test]
+    fn x520_watch_signals_a_late_event_node_before_stop() {
+        let path = std::env::temp_dir().join(format!("fe-input-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let dir = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let watch = input_watch(&dir).unwrap();
+        let input = InputDevices { devices: Vec::new(), watch: Some(watch), fe: true };
+        let mut fds = Vec::new();
+        rebuild_pollfds(&input, -1, &mut fds);
+        assert_eq!(fds.len(), 2);
+        let node = path.join("event7");
+        std::fs::File::create_new(&node).unwrap();
+        // SAFETY: two initialized pollfds, each owned for this test.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, 1000) };
+        std::fs::remove_file(node).unwrap();
+        std::fs::remove_dir(path).unwrap();
+        assert_eq!(ready, 1);
+        assert_eq!(fds[0].revents, libc::POLLIN);
     }
 
     #[test]

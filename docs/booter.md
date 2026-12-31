@@ -1,6 +1,6 @@
 # The booter: xnuhost and the loader
 
-On the [SM-X520 trial](../fe/FE11.md), xnuhost connects to the root handoff socket under the stage mounted at `/data` before HAL initialization. It consumes the request and closes the socket after opening the native input reader, including for offline sessions.
+On the [SM-X520 trial](../fe/FE11.md), xnuhost opens the passive input descriptors and connects to the root handoff socket under the stage mounted at `/data` before HAL initialization. It consumes the request and closes the socket after starting the input thread, including for offline sessions. If the launcher relay is unavailable, the input reader still starts.
 
 See [frame handoff](idroid-frame-handoff.md) for how xnuhost wakes the DRM copy worker only on new mailbox work, keeps separate damage regions, and publishes grouped fence completions.
 
