@@ -838,22 +838,17 @@ fn connect_host(fd: c_int, path: &CStr) -> Result<(), c_int> {
     }
 }
 
-const SMALL_REPLY_MAX: usize = 4096;
-
-#[repr(C, align(8))]
-struct SmallBuf([u8; size_of::<gpulink::Reply>() + SMALL_REPLY_MAX]);
-
 thread_local! {
-    // A nested call can take its own allocation without aliasing an in-flight recvmsg.
-    static LARGE_REPLY: core::cell::Cell<Vec<u8>> = const { core::cell::Cell::new(Vec::new()) };
+    // Out-of-line calls and kHello may offer no output storage. A nested call can take
+    // its own allocation without aliasing an in-flight recvmsg.
+    static REPLY_SCRATCH: core::cell::Cell<Vec<u8>> = const { core::cell::Cell::new(Vec::new()) };
 }
 
-fn reply_recv_cap(op: gpulink::Op, struct_out_max: u64) -> usize {
-    let rp_size = size_of::<gpulink::Reply>();
+fn reply_payload_cap(op: gpulink::Op, struct_out_max: u64) -> usize {
     if op == gpulink::kHello {
-        rp_size + gpulink::kStructMax as usize
+        gpulink::kStructMax as usize
     } else {
-        rp_size + (struct_out_max.min(gpulink::kStructMax as u64) as usize)
+        struct_out_max.min(gpulink::kStructMax as u64) as usize
     }
 }
 
@@ -934,23 +929,26 @@ fn exchange(
         if n != (rq_size + rq.struct_in_size as usize) as isize {
             return false;
         }
-        let need_cap = reply_recv_cap(rq.op, rq.struct_out_max);
-        let mut small_buf = core::mem::MaybeUninit::<SmallBuf>::uninit();
-        let mut large_buf = Vec::new();
-        let (recv_buf, recv_cap) = if need_cap <= size_of::<SmallBuf>() {
-            (small_buf.as_mut_ptr().cast::<u8>(), size_of::<SmallBuf>())
+        // Scatter the one packet into its final header and IOKit output storage. Scalar-only
+        // calls use one iovec and no scratch space. Bound both paths by the request, never by
+        // the capacity left from a previous, larger reply.
+        let cap = reply_payload_cap(rq.op, rq.struct_out_max);
+        bytes.clear();
+        let mut scratch = (bytes.capacity() < cap).then(|| REPLY_SCRATCH.take());
+        let payload = if let Some(buf) = &mut scratch {
+            buf.reserve(cap);
+            buf.as_mut_ptr()
         } else {
-            large_buf = LARGE_REPLY.take();
-            // recvmsg initializes only the returned prefix. Keep the vector length
-            // zero, even if we previously received a much larger reply here.
-            large_buf.reserve(need_cap);
-            (large_buf.as_mut_ptr(), need_cap)
+            bytes.as_mut_ptr()
         };
-        let mut in_ = libc::iovec { iov_base: recv_buf.cast(), iov_len: recv_cap };
+        let mut in_ = [
+            libc::iovec { iov_base: core::ptr::from_mut(rp).cast(), iov_len: rp_size },
+            libc::iovec { iov_base: payload.cast(), iov_len: cap },
+        ];
         let mut control = [0u64; 4];
         let mut reply: libc::msghdr = core::mem::zeroed();
-        reply.msg_iov = &mut in_;
-        reply.msg_iovlen = 1;
+        reply.msg_iov = in_.as_mut_ptr();
+        reply.msg_iovlen = if cap == 0 { 1 } else { 2 };
         reply.msg_control = control.as_mut_ptr().cast();
         reply.msg_controllen = libc::CMSG_SPACE(size_of::<c_int>() as u32) as _;
         loop {
@@ -961,26 +959,19 @@ fn exchange(
                 break;
             }
         }
-        if n < 0 {
-            return false;
-        }
-        let received = take_reply_fd(&reply);
-        let mut ok = n >= rp_size as isize && received.is_ok();
+        let received = if n >= 0 { take_reply_fd(&reply) } else { Err(()) };
+        // Reply consists solely of integers. Only expose the initialized payload prefix
+        // after checking the whole header, exact packet length and ancillary data.
+        let len = rp.struct_out_size as usize;
+        let ok = received.is_ok() && len <= cap && n == (rp_size + len) as isize && rp.scalars_out <= gpulink::kScalars;
         let got = received.unwrap_or(-1);
-        if ok {
-            *rp = recv_buf.cast::<gpulink::Reply>().read_unaligned();
-            ok = rp_size + rp.struct_out_size as usize == n as usize && rp.scalars_out <= gpulink::kScalars;
-        }
-        if ok {
-            if rp.struct_out_size != 0 {
-                bytes.clear();
-                bytes.extend_from_slice(core::slice::from_raw_parts(recv_buf.add(rp_size), n as usize - rp_size));
-            } else {
-                bytes.clear();
+        if let Some(buf) = scratch {
+            if ok {
+                bytes.extend_from_slice(core::slice::from_raw_parts(buf.as_ptr(), len));
             }
-        }
-        if need_cap > size_of::<SmallBuf>() {
-            LARGE_REPLY.set(large_buf);
+            REPLY_SCRATCH.set(buf);
+        } else if ok {
+            bytes.set_len(len);
         }
         match passed {
             Some(p) if ok => *p = got,
@@ -3042,6 +3033,49 @@ mod tests {
     }
 
     #[test]
+    fn gpu_reply_reuses_iokit_storage_and_checks_each_packet_before_exposing_bytes() {
+        let mut pair = [-1; 2];
+        // SAFETY: socketpair fills both descriptors on success, transferred once to OwnedFd.
+        let (a, b) = unsafe {
+            assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, pair.as_mut_ptr()), 0);
+            (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1]))
+        };
+        let mut bytes = vec![0xaa; 8192];
+        let storage = bytes.as_ptr();
+        REPLY_SCRATCH.set(Vec::new());
+        // capacity requested, payload sent, payload declared, scalar count, expected result
+        for (cap, len, declared, count, valid) in [
+            (8192, 8192, 8192, 1, true),
+            (128, 24, 24, 1, true),
+            (16, 17, 16, 1, false), // truncated despite enough underlying allocation
+            (16, 8, 16, 1, false),
+            (16, 16, 16, gpulink::kScalars + 1, false),
+            (0, 1, 0, 1, false),
+            (0, 0, 0, 1, true),
+        ] {
+            let mut packet = vec![0x55u8; size_of::<gpulink::Reply>() + len];
+            let mut header = gpulink::Reply { struct_out_size: declared, scalars_out: count, ..Default::default() };
+            header.out[0] = 123;
+            // SAFETY: packet holds a complete initialized header and the stated payload.
+            unsafe {
+                packet.as_mut_ptr().cast::<gpulink::Reply>().write_unaligned(header);
+                assert_eq!(libc::send(b.as_raw_fd(), packet.as_ptr().cast(), packet.len(), 0), packet.len() as isize);
+            }
+            let rq = gpulink::Request { op: gpulink::kMethod, struct_out_max: cap, ..Default::default() };
+            let mut rp = gpulink::Reply::default();
+            assert_eq!(exchange(a.as_raw_fd(), &rq, core::ptr::null(), &mut rp, &mut bytes, None), valid);
+            assert_eq!(bytes.as_ptr(), storage);
+            assert_eq!(REPLY_SCRATCH.take().capacity(), 0);
+            if valid {
+                assert_eq!(rp.out[0], 123);
+                assert_eq!(bytes, vec![0x55; len]);
+            } else {
+                assert!(bytes.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn large_replies_reuse_the_allocation_but_still_bound_each_packet() {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         let mut pair = [-1; 2];
@@ -3066,12 +3100,12 @@ mod tests {
             if ok {
                 assert_eq!(bytes, vec![0x55; len]);
             }
-            let buf = LARGE_REPLY.take();
+            let buf = REPLY_SCRATCH.take();
             if storage.is_null() {
                 storage = buf.as_ptr();
             }
             assert_eq!(storage, buf.as_ptr());
-            LARGE_REPLY.set(buf);
+            REPLY_SCRATCH.set(buf);
         }
     }
 
@@ -3116,15 +3150,13 @@ mod tests {
     }
 
     #[test]
-    fn reply_recv_cap_uses_small_stack_buf_and_exact_large_cap() {
-        let rp_size = size_of::<gpulink::Reply>();
-        assert_eq!(reply_recv_cap(gpulink::kMethod, 0), rp_size);
-        assert_eq!(reply_recv_cap(gpulink::kMethod, 256), rp_size + 256);
-        assert_eq!(reply_recv_cap(gpulink::kMethod, 4096), rp_size + 4096);
-        assert!(reply_recv_cap(gpulink::kMethod, 4096) <= size_of::<SmallBuf>());
-        assert_eq!(reply_recv_cap(gpulink::kMethod, 5000), rp_size + 5000);
-        assert_eq!(reply_recv_cap(gpulink::kMethod, u64::MAX), rp_size + gpulink::kStructMax as usize);
-        assert_eq!(reply_recv_cap(gpulink::kHello, 0), rp_size + gpulink::kStructMax as usize);
+    fn reply_payload_cap_bounds_methods_and_allows_hello_record() {
+        assert_eq!(reply_payload_cap(gpulink::kMethod, 0), 0);
+        assert_eq!(reply_payload_cap(gpulink::kMethod, 256), 256);
+        assert_eq!(reply_payload_cap(gpulink::kMethod, 4096), 4096);
+        assert_eq!(reply_payload_cap(gpulink::kMethod, 5000), 5000);
+        assert_eq!(reply_payload_cap(gpulink::kMethod, u64::MAX), gpulink::kStructMax as usize);
+        assert_eq!(reply_payload_cap(gpulink::kHello, 0), gpulink::kStructMax as usize);
     }
 
     #[test]

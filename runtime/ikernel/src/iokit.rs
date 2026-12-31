@@ -7,6 +7,7 @@
 //! properties in binary and XML form, iterators and user-client connections.
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::borrow::Cow;
 
 use crate::brightness;
 use crate::global::{cbuf, Global};
@@ -3966,9 +3967,19 @@ impl Reader {
         let n = self.u32() as usize;
         self.take(n).to_vec()
     }
-    fn scalars(&mut self) -> Vec<u64> {
+    // IOKit methods normally pass at most 16 words. Keep those on the caller's
+    // stack, still accepting larger inputs and unaligned Mach messages.
+    fn scalars<'a>(&mut self, scratch: &'a mut [u64; 16]) -> Cow<'a, [u64]> {
         let n = self.u32() as usize;
-        self.take(n * 8).chunks_exact(8).map(|w| u64::from_ne_bytes(w.try_into().unwrap())).collect()
+        let words = self.take(n * 8).as_chunks::<8>().0;
+        if words.len() > scratch.len() {
+            return Cow::Owned(words.iter().copied().map(u64::from_ne_bytes).collect());
+        }
+        let values = &mut scratch[..words.len()];
+        for (value, word) in values.iter_mut().zip(words) {
+            *value = u64::from_ne_bytes(*word);
+        }
+        Cow::Borrowed(values)
     }
 
     fn interest(&mut self, type_: &mut Vec<u8>, refs: &mut [u64; 8], wide: bool) -> bool {
@@ -4377,6 +4388,7 @@ struct SwapNote {
     present_max_ns: u64,
     arrival_ns: u64,
     longest_ns: u64,
+    longest_end_ns: u64,
     late: u64,
     parsed: u64,
     last_ns: u64,
@@ -4408,6 +4420,7 @@ fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: Swa
     n.parsed = parsed;
     let n = *n;
     hold.note.longest_ns = 0;
+    hold.note.longest_end_ns = 0;
     hold.note.late = 0;
     hold.note.coalesced = 0;
     hold.note.paced = 0;
@@ -4417,7 +4430,7 @@ fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: Swa
     drop(hold);
     let fourcc = layout.pixel_format.to_be_bytes().map(|c| if c.is_ascii_graphic() { c } else { b'.' });
     logf!(
-        "framebuffer: swaps parsed %llu, swap %u surface %u fourcc %.4s (0x%08x) plane_count %u, waits %u+%u unresolved, signals %u+%u unresolved, %u not ports, GPU presents %llu attempted %llu ok %llu failed, IDFB %llu publications, %llu coalesced, queue %llu max-us, present %llu max-us, SwapBegin %llu paced %llu timed out, SwapEnd %llu >12.5ms, %llu max-us",
+        "framebuffer: swaps parsed %llu, swap %u surface %u fourcc %.4s (0x%08x) plane_count %u, waits %u+%u unresolved, signals %u+%u unresolved, %u not ports, peak gap ended us %llu, GPU presents %llu attempted %llu ok %llu failed, IDFB %llu publications, %llu coalesced, queue %llu max-us, present %llu max-us, SwapBegin %llu paced %llu timed out, SwapEnd %llu >12.5ms, %llu max-us",
         parsed as c_ulonglong,
         swap.id,
         surface_id,
@@ -4429,6 +4442,7 @@ fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: Swa
         swap.signals.len() as c_uint,
         swap.unresolved_signals,
         swap.not_ports,
+        (n.longest_end_ns / 1000) as c_ulonglong,
         n.attempts as c_ulonglong,
         n.ok as c_ulonglong,
         n.failed as c_ulonglong,
@@ -4478,6 +4492,7 @@ static g_swaps_lock: Global<Mutex<Swaps>> = Global::new(Mutex::new(Swaps {
         present_max_ns: 0,
         arrival_ns: 0,
         longest_ns: 0,
+        longest_end_ns: 0,
         late: 0,
         parsed: 0,
         last_ns: 0,
@@ -5042,7 +5057,10 @@ fn swap_end(mut swap: Swap) {
     let n = &mut hold.note;
     if n.arrival_ns != 0 {
         let gap = swap.queued_ns.saturating_sub(n.arrival_ns);
-        n.longest_ns = n.longest_ns.max(gap);
+        if gap > n.longest_ns {
+            n.longest_ns = gap;
+            n.longest_end_ns = swap.queued_ns;
+        }
         n.late += u64::from(gap > 12_500_000);
     }
     n.arrival_ns = n.arrival_ns.max(swap.queued_ns);
@@ -8975,7 +8993,8 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             // io_connect_method, io_connect_async_method
             // The GPU bundle's calls are every frame's: in the log only with the traps.
             let event_port = kind == Kobj::kIoConnect && (rq.kobj_data & gpu::kEventPortTag) != 0;
-            let gpu_call = (event_port || conn.is_some_and(Connection::gpu_bundle)) && !log_on(Log::kTrap);
+            let gpu_bundle = !event_port && conn.is_some_and(Connection::gpu_bundle);
+            let gpu_call = (event_port || gpu_bundle) && !log_on(Log::kTrap);
             if !event_port && conn.is_none() {
                 out.ret = kIOReturnBadArgument;
                 return true;
@@ -9032,7 +9051,8 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 }
             }
             let selector = rd.u32();
-            let scalars = rd.scalars();
+            let mut scalar_inputs = [0; 16];
+            let scalars = rd.scalars(&mut scalar_inputs);
             let mut inband = rd.inband();
             let ool_in = rd.u64();
             let ool_in_size = rd.u64();
@@ -9049,12 +9069,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             let ool_addr = rd.u64();
             let ool_out = rd.u64();
             let mut ool_written: u64 = 0;
+            let mut scalar_outputs = [0u64; 16];
+            let mut oscal = &mut scalar_outputs[..scalar_out.min(16) as usize];
             if event_port {
-                if scalar_out > 16 {
-                    scalar_out = 16;
-                }
-                let mut oscal = vec![0u64; scalar_out as usize];
-                let r = gpu::event_method(rq.kobj_data & !gpu::kEventPortTag, selector, &scalars, &mut oscal);
+                let r = gpu::event_method(rq.kobj_data & !gpu::kEventPortTag, selector, &scalars, oscal);
                 if r != 0 {
                     ilog!(
                         kMissing,
@@ -9066,7 +9084,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     out.ret = r;
                     return true;
                 }
-                out.method_output(&[], &oscal[..scalar_out as usize], 0); // ool_output_size
+                out.method_output(&[], oscal, 0); // ool_output_size
                 return true;
             }
             let Some(cn) = conn else {
@@ -9110,11 +9128,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             if inband_out > 4096 {
                 inband_out = 4096;
             }
-            if scalar_out > 16 {
-                scalar_out = 16;
-            }
+            scalar_out = oscal.len() as u32;
             let mut obytes = vec![0u8; inband_out as usize];
-            let mut oscal = vec![0u64; scalar_out as usize];
+            let mut surface_scalars;
             let baseband_handle = cn.baseband_handle.load(Ordering::Acquire);
             if baseband_handle != 0 {
                 let struct_out_cap =
@@ -9229,10 +9245,11 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 if selector == 2 && !fast_path.is_null() {
                     copy_latest_motion(cn.node, fast_path);
                 }
-            } else if conforms(&g_nodes()[cn.node as usize], gpu::kServiceClass.to_bytes()) {
-                let mut so = Vec::new();
+            } else if gpu_bundle || conforms(&g_nodes()[cn.node as usize], gpu::kServiceClass.to_bytes()) {
+                // gpu::method clears the output and fills it with just the returned bytes.
+                // Reuse the requested inline capacity instead of allocating a second buffer.
                 let out_max = if ool_addr != 0 && ool_out != 0 { ool_out } else { inband_out as u64 };
-                let r = gpu::method(cn.type_, selector, &scalars, &inband, out_max, &mut oscal, &mut so);
+                let r = gpu::method(cn.type_, selector, &scalars, &inband, out_max, oscal, &mut obytes);
                 if r != 0 {
                     ilog!(
                         kMissing,
@@ -9245,15 +9262,14 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     return true;
                 }
                 if ool_addr != 0 && ool_out != 0 {
-                    if (so.len() as u64) > ool_out || !guest_output(ool_addr, &so) {
+                    if (obytes.len() as u64) > ool_out || !guest_output(ool_addr, &obytes) {
                         out.ret = kIOReturnBadArgument;
                         return true;
                     }
-                    ool_written = so.len() as u64;
+                    ool_written = obytes.len() as u64;
                     inband_out = 0;
                 } else {
-                    inband_out = so.len() as u32;
-                    obytes = so;
+                    inband_out = obytes.len() as u32;
                 }
             } else if cls == b"IOSurfaceRoot" && async_ {
                 // Notification registrations (surface events for this client): accepted, never fired.
@@ -9270,14 +9286,17 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     return true;
                 }
                 let mut so = Vec::new();
+                // Only IOSurface methods can grow the scalar vector.
+                surface_scalars = vec![0; scalar_out as usize];
                 let r = iosurface::method(
                     selector,
                     &scalars,
                     &inband,
                     if have { Some(&props) } else { None },
-                    &mut oscal,
+                    &mut surface_scalars,
                     &mut so,
                 );
+                oscal = &mut surface_scalars;
                 if r != 0 {
                     if !frame_call {
                         ilog!(kMissing, "IOSurface method %u -> %#x", selector as c_uint, r as c_int);
@@ -9423,7 +9442,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     || (selector == 72 && scalars.get(2) == Some(&3))
                     || (selector == 73 && scalars.first() == Some(&3))
                 {
-                    let ret = frame_info_method(&mut cn.state(), selector, &scalars, &mut oscal, &mut obytes);
+                    let ret = frame_info_method(&mut cn.state(), selector, &scalars, oscal, &mut obytes);
                     if ret != 0 {
                         out.ret = ret;
                         return true;
@@ -9448,7 +9467,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         }
                     }
                 } else if let Some(ret) =
-                    crate::brightness::on_iomfb_brightness_method(selector, &scalars, &inband, &mut oscal, &mut obytes)
+                    crate::brightness::on_iomfb_brightness_method(selector, &scalars, &inband, oscal, &mut obytes)
                 {
                     if ret != 0 {
                         out.ret = ret;
@@ -10897,13 +10916,34 @@ mod tests {
     }
 
     #[test]
+    fn reader_method_scalars_use_scratch_and_preserve_oversized_inputs() {
+        let mut scratch = [0; 16];
+        for count in [0u64, 1, 16, 17] {
+            let expected: Vec<_> = (0..count).map(|i| u64::MAX - i).collect();
+            // Mach fields can start on a four-byte boundary.
+            let mut body = (count as u32).to_ne_bytes().to_vec();
+            for value in &expected {
+                body.extend_from_slice(&value.to_ne_bytes());
+            }
+            body.extend_from_slice(&42u32.to_ne_bytes());
+            let rq = Request { data: body.as_ptr(), data_size: body.len() as u32, ..Default::default() };
+            let mut rd = Reader::new(&rq);
+            let values = rd.scalars(&mut scratch);
+            assert_eq!(values.as_ref(), expected);
+            assert_eq!(matches!(values, Cow::Borrowed(_)), count <= 16);
+            assert_eq!(rd.u32(), 42);
+            assert_eq!(rd.left(), 0);
+        }
+    }
+
+    #[test]
     fn reader_bounds_inline_fields_and_binary_nesting() {
         for len in 0..=12 {
             let buf = [0xff; 12];
             let rq = Request { data: buf.as_ptr(), data_size: len, ..Default::default() };
             assert!(Reader::new(&rq).cstr().is_empty());
             assert!(Reader::new(&rq).inband().is_empty());
-            assert!(Reader::new(&rq).scalars().is_empty());
+            assert!(Reader::new(&rq).scalars(&mut [0; 16]).is_empty());
             if len < 8 {
                 assert_eq!(Reader::new(&rq).u64(), 0)
             }
@@ -11457,6 +11497,13 @@ mod tests {
             assert_eq!(out.ret, 0);
             out.payload
         };
+        // A caller asking for more output words than the ABI allows still gets
+        // the bounded, zero-padded reply (IsMainDisplay returns just one value).
+        let reply = method(18, &[], u32::MAX);
+        assert_eq!(reply.len(), 16 + 16 * 8);
+        assert_eq!(&reply[4..8], &16u32.to_ne_bytes());
+        assert_eq!(&reply[8..16], &1u64.to_ne_bytes());
+        assert!(reply[16..].iter().all(|&b| b == 0));
         let power = |mode| {
             method(12, &[mode], 0);
         };

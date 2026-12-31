@@ -5,6 +5,7 @@
 //! (wired to `display_out.rs` + zero-copy `scanout.rs`), and trace/dump output.
 //! The Reims ABI, direct heap texture queries and peer disconnect handling follow iDroid c5efe1f5.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{c_uint, c_void, CString};
 use std::fmt::Write as _;
@@ -1887,9 +1888,9 @@ impl Host {
         self.post_internal(msg, reply_type, reply_out, out_seqno, gone, None, None)
     }
 
-    fn post_with_closed<G: FnMut() -> bool>(
+    fn post_with_closed<'a, G: FnMut() -> bool>(
         &self,
-        msg: Vec<u8>,
+        msg: impl Into<Cow<'a, [u8]>>,
         reply_type: u32,
         reply_out: Option<&mut Vec<u8>>,
         out_seqno: Option<&mut u64>,
@@ -1900,9 +1901,9 @@ impl Host {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn post_internal<G: FnMut() -> bool>(
+    fn post_internal<'a, G: FnMut() -> bool>(
         &self,
-        mut msg: Vec<u8>,
+        msg: impl Into<Cow<'a, [u8]>>,
         reply_type: u32,
         mut reply_out: Option<&mut Vec<u8>>,
         out_seqno: Option<&mut u64>,
@@ -1910,8 +1911,7 @@ impl Host {
         release: Option<(u64, u64)>,
         closed: Option<&AtomicBool>,
     ) -> i32 {
-        let s = self.started();
-        let data = RGFX_CONTROL_RING_DATA_SIZE;
+        let msg = msg.into();
         let seqno;
         let ready = (reply_type != 0).then(|| Arc::new(Condvar::new()));
         {
@@ -1919,38 +1919,18 @@ impl Host {
             let h_type = get32(&msg, RgfxMsgHeader_type);
             let len = msg.len();
             let (mut posting, pad) = self.post_room(posting, len as u64);
-            posting.seqno += 1;
+            self.write_record(&mut posting, pad, &msg);
             seqno = posting.seqno;
-            set(&mut msg, RgfxMsgHeader_size, len as u64);
-            set(&mut msg, RgfxMsgHeader_seqno, seqno);
-            if pad != 0 {
-                let mut words = [0u8; 8];
-                words[0..4].copy_from_slice(&RGFX_MSG_PAD.to_le_bytes());
-                words[4..8].copy_from_slice(&(pad as u32).to_le_bytes());
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        words.as_ptr(),
-                        s.ring0_submit().add(RGFX_RING_HEADER_SIZE as usize + (posting.produced % data) as usize),
-                        8,
-                    );
-                }
-                posting.produced += pad;
-            }
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    msg.as_ptr(),
-                    s.ring0_submit().add(RGFX_RING_HEADER_SIZE as usize + (posting.produced % data) as usize),
-                    len,
-                );
-            }
-            posting.produced += len as u64;
             if let Some(ready) = &ready {
                 // The ring owns its copy. Reuse small request storage for the matching reply, but
                 // don't retain large library chunks while waiting for a compile.
-                msg.clear();
-                if msg.capacity() > 256 {
-                    msg = Vec::new();
-                }
+                let reply = match msg {
+                    Cow::Owned(mut v) if v.capacity() <= 256 => {
+                        v.clear();
+                        v
+                    }
+                    _ => Vec::new(),
+                };
                 let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
                 st.waiters.insert(
                     seqno,
@@ -1958,7 +1938,7 @@ impl Host {
                         release,
                         ready: Arc::clone(ready),
                         type_: reply_type,
-                        reply: msg,
+                        reply,
                         done: false,
                         sent_type: h_type,
                     },
@@ -2014,18 +1994,48 @@ impl Host {
         self.post_with(msg, reply_type, Some(reply), None, || false)
     }
 
-    /// Publish once per batch when there is room and release the lock when the ring fills.
-    fn post_run(&self, mut messages: &[u8], count: u32) -> u64 {
+    /// Only complete, validated records in this run. Copy a contiguous batch
+    /// once, replacing the caller's sequence numbers before publication.
+    fn post_run(&self, mut messages: &[u8]) {
         let mut posting = self.post_lock.lock().unwrap_or_else(|e| e.into_inner());
-        for _ in 0..count {
-            let size = get32(messages, RgfxMsgHeader_size) as usize;
-            let pad;
-            (posting, pad) = self.post_room(posting, size as u64);
-            self.write_record(&mut posting, pad, &messages[..size]);
-            messages = &messages[size..];
+        let ring = self.started().ring0_submit();
+        let data = RGFX_CONTROL_RING_DATA_SIZE;
+        let offset = posting.produced % data;
+        let size = messages.len() as u64;
+        if messages.len() > SIZEOF_RgfxObjectDestroy
+            && size <= data - offset
+            && posting.produced.wrapping_sub(unsafe { load64(ring.add(K_CONSUMER)) }) <= data - size
+        {
+            // SAFETY: post_lock reserves this entire unused interval until
+            // publish_posts. Read sizes only from our private request, never
+            // from writable shared memory. The consumer sees no partial run.
+            let dst = unsafe { ring.add((RGFX_RING_HEADER_SIZE + offset) as usize) };
+            unsafe { std::ptr::copy_nonoverlapping(messages.as_ptr(), dst, messages.len()) };
+            let mut at = 0;
+            while at < messages.len() {
+                let len = get32(&messages[at..], RgfxMsgHeader_size) as usize;
+                assert!(len >= SIZEOF_RgfxMsgHeader && len <= messages.len() - at);
+                posting.seqno += 1;
+                // SAFETY: this header, including the sequence field, fits in the reserved interval.
+                unsafe {
+                    dst.add(at + RgfxMsgHeader_seqno.0).cast::<u64>().write_unaligned(posting.seqno.to_le());
+                }
+                at += len;
+            }
+            posting.produced += size;
+        } else {
+            // A lone destroy needs no bulk copy. Preserve record-level padding
+            // and partial publication under backpressure.
+            while !messages.is_empty() {
+                let size = get32(messages, RgfxMsgHeader_size) as usize;
+                assert!(size >= SIZEOF_RgfxMsgHeader && size <= messages.len());
+                let pad;
+                (posting, pad) = self.post_room(posting, size as u64);
+                self.write_record(&mut posting, pad, &messages[..size]);
+                messages = &messages[size..];
+            }
         }
         self.publish_posts(&posting);
-        posting.seqno
     }
 
     /// Copy one record into space reserved by post_room. The caller publishes it.
@@ -2997,12 +3007,17 @@ impl Host {
                 let type_ = get32(struct_in, RgfxMsgHeader_type);
                 let obj_id =
                     u64::from_le_bytes(struct_in[SIZEOF_RgfxMsgHeader..SIZEOF_RgfxMsgHeader + 8].try_into().unwrap());
+                let mut spans = [RgfxRegionSpan::default(); K_RGFX_MAX_REGION_SPANS];
+                let span_count = rgfx_region_spans(type_, struct_in, &mut spans);
+                if span_count < 0 || !rgfx_submit_admitted(type_) {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
                 let context = {
                     let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(cl) = st.clients.get(&c.id) else { return K_IO_RETURN_NOT_OPEN };
                     if !cl.has_context
-                        || !rgfx_submit_admitted(type_)
                         || (obj_id >> RGFX_CONTEXT_OBJ_ID_SHIFT) != cl.context as u64
+                        || spans[..span_count as usize].iter().any(|span| !cl.in_blocks(span.offset, span.length))
                     {
                         return K_IO_RETURN_BAD_ARGUMENT;
                     }
@@ -3011,20 +3026,6 @@ impl Host {
                 if rgfx_submit_routes_queue_destroy(type_) && self.destroy_queue_if_tracked(c.id, obj_id) {
                     rp.out[0] = 0;
                     return K_IO_RETURN_SUCCESS;
-                }
-                let mut spans = [RgfxRegionSpan::default(); K_RGFX_MAX_REGION_SPANS];
-                let span_count = rgfx_region_spans(type_, struct_in, &mut spans);
-                if span_count < 0 {
-                    return K_IO_RETURN_BAD_ARGUMENT;
-                }
-                {
-                    let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some(cl) = st.clients.get(&c.id) else { return K_IO_RETURN_NOT_OPEN };
-                    for span in &spans[..span_count as usize] {
-                        if !cl.in_blocks(span.offset, span.length) {
-                            return K_IO_RETURN_BAD_ARGUMENT;
-                        }
-                    }
                 }
                 if type_ == RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN
                     && struct_in.len() == SIZEOF_RgfxHeapTextureSizeAndAlign
@@ -3127,16 +3128,16 @@ impl Host {
                         *cl.submits_noted.entry(type_).or_insert(0) += 1;
                     }
                 }
-                let msg = struct_in.to_vec();
                 if type_ == RGFX_CMD_TEXTURE_FROM_IOSURFACE
-                    && msg.len() >= SIZEOF_RgfxTextureFromIOSurface
-                    && !self.prepare_surface_texture(context, &msg)
+                    && struct_in.len() >= SIZEOF_RgfxTextureFromIOSurface
+                    && !self.prepare_surface_texture(context, struct_in)
                 {
                     return K_IO_RETURN_TIMEOUT;
                 }
                 let mut reply = Vec::new();
                 let mut seqno = 0u64;
-                let r = self.post_with_closed(msg, reply_type, Some(&mut reply), Some(&mut seqno), gone, &c.closed);
+                let r =
+                    self.post_with_closed(struct_in, reply_type, Some(&mut reply), Some(&mut seqno), gone, &c.closed);
                 let closed_since = c.closed.load(Ordering::Acquire);
                 if rgfx_submit_destroys_behind(type_, true, r == K_IO_RETURN_ABORTED, closed_since) {
                     self.post_fire(object_destroy(obj_id));
@@ -3184,17 +3185,9 @@ impl Host {
             kRgfxAccelMethodSubmitBatch => {
                 let publishes = n_in == 3;
                 let size = struct_in.len();
-                let context = {
-                    let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some(cl) = st.clients.get(&c.id) else { return K_IO_RETURN_NOT_OPEN };
-                    if !cl.has_context {
-                        return K_IO_RETURN_BAD_ARGUMENT;
-                    }
-                    cl.context
-                };
                 if (n_in != 0 && !publishes)
                     || n_out != if publishes { 2 } else { 1 }
-                    || size == 0
+                    || size < SIZEOF_RgfxMsgHeader + 8
                     || (size as u64) > kRgfxSubmitBatchBytes
                     || (publishes && (inp[2] & !kRgfxPublishFlags) != 0)
                 {
@@ -3207,6 +3200,10 @@ impl Host {
                 };
                 let mut count = 0u32;
                 let mut at = 0usize;
+                let mut has_destroys = false;
+                // Validate the packet without the shared lock. All IDs must
+                // agree, then the queue lookup checks the client's context.
+                let context = obj_at(0) >> RGFX_CONTEXT_OBJ_ID_SHIFT;
                 while at < size {
                     if size - at < SIZEOF_RgfxMsgHeader + 8 {
                         return K_IO_RETURN_BAD_ARGUMENT;
@@ -3216,47 +3213,55 @@ impl Host {
                     if sz == 0 || sz != rgfx_submit_batch_size(ty) || (sz as usize) > size - at {
                         return K_IO_RETURN_BAD_ARGUMENT;
                     }
-                    if (obj_at(at) >> RGFX_CONTEXT_OBJ_ID_SHIFT) != context as u64 {
+                    if (obj_at(at) >> RGFX_CONTEXT_OBJ_ID_SHIFT) != context {
                         return K_IO_RETURN_BAD_ARGUMENT;
                     }
+                    has_destroys |= rgfx_submit_routes_queue_destroy(ty);
                     at += sz as usize;
                     count += 1;
                 }
-                if self.config.trace {
-                    let mut p = 0;
-                    while p < size {
-                        let sz = get32(&struct_in[p..], RgfxMsgHeader_size) as usize;
-                        self.note_texture(&struct_in[p..p + sz]);
-                        p += sz;
-                    }
-                }
-                let queue_listed = |obj_id: u64| -> bool {
+                // Most destroys are ordinary resources. Check the client's
+                // queues once per run instead of locking for every object.
+                // Drop the guard before posting (ring space can block).
+                let mut from = 0;
+                while from < size {
                     let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-                    st.clients.get(&c.id).is_some_and(|cl| cl.queues.iter().any(|q| q.create.obj_id == obj_id))
-                };
-                let mut from_at = 0usize;
-                let mut at = 0usize;
-                let mut from = 0u32;
-                for i in 0..=count {
-                    if i < count {
+                    let Some(cl) = st.clients.get(&c.id) else { return K_IO_RETURN_NOT_OPEN };
+                    if !cl.has_context || context != cl.context as u64 {
+                        return K_IO_RETURN_BAD_ARGUMENT;
+                    }
+                    let mut at = if has_destroys && !cl.queues.is_empty() { from } else { size };
+                    while at < size {
                         let ty = get32(&struct_in[at..], RgfxMsgHeader_type);
-                        if !(rgfx_submit_routes_queue_destroy(ty) && queue_listed(obj_at(at))) {
-                            at += get32(&struct_in[at..], RgfxMsgHeader_size) as usize;
-                            continue;
-                        }
-                    }
-                    if i > from {
-                        self.post_run(&struct_in[from_at..], i - from);
-                    }
-                    if i < count {
-                        let obj = obj_at(at);
-                        if !self.destroy_queue_if_tracked(c.id, obj) {
-                            self.post_run(&struct_in[at..], 1);
+                        if rgfx_submit_routes_queue_destroy(ty)
+                            && cl.queues.iter().any(|q| q.create.obj_id == obj_at(at))
+                        {
+                            break;
                         }
                         at += get32(&struct_in[at..], RgfxMsgHeader_size) as usize;
                     }
-                    from = i + 1;
-                    from_at = at;
+                    drop(st);
+                    if from == 0 && self.config.trace {
+                        let mut p = 0;
+                        while p < size {
+                            let sz = get32(&struct_in[p..], RgfxMsgHeader_size) as usize;
+                            self.note_texture(&struct_in[p..p + sz]);
+                            p += sz;
+                        }
+                    }
+                    if at == size {
+                        break;
+                    }
+                    if at > from {
+                        self.post_run(&struct_in[from..at]);
+                    }
+                    from = at + get32(&struct_in[at..], RgfxMsgHeader_size) as usize;
+                    if !self.destroy_queue_if_tracked(c.id, obj_at(at)) {
+                        self.post_run(&struct_in[at..from]);
+                    }
+                }
+                if from < size {
+                    self.post_run(&struct_in[from..]);
                 }
                 if c.closed.load(Ordering::Acquire) {
                     let mut at = 0usize;
@@ -5091,7 +5096,7 @@ impl Host {
         self.say(&format!(
             "delivery (an upper bound: a buffer split between encoders counts its later parts): {}: {} completions \
              over a {:.1} s window, the GPU ran {:.1} ms, placed samples seen this long after the GPU ended it: p50 \
-             {} ms, p95 {} ms, p99 {} ms, max {} ms, mean {} ms; {} placements rejected",
+             {} ms, p95 {} ms, p99 {} ms, max {} ms, mean {} ms; {} placements rejected, window ended us {}",
             c.shared.name,
             c.lat_count,
             (now - c.lat_first_ns) as f64 / 1e9,
@@ -5101,7 +5106,8 @@ impl Host {
             p99,
             c.lat_max_ms,
             c.lat_sum_ms / c.lat_count.max(1),
-            c.lat_rejected
+            c.lat_rejected,
+            now / 1000
         ));
         c.lat_first_ns = now;
         c.lat_ms.fill(0);
@@ -7170,7 +7176,7 @@ mod tests {
             lines[0],
             "delivery (an upper bound: a buffer split between encoders counts its later parts): SpringBoard: 4 \
              completions over a 1.0 s window, the GPU ran 14.0 ms, placed samples seen this long after the GPU ended \
-             it: p50 0 ms, p95 255 ms, p99 255 ms, max 400 ms, mean 101 ms; 1 placements rejected"
+             it: p50 0 ms, p95 255 ms, p99 255 ms, max 400 ms, mean 101 ms; 1 placements rejected, window ended us 182706681000"
         );
         // Window reset retains lat_first_ns = now and zeros counters/buckets.
         assert_eq!(client.lat_first_ns, t1);
@@ -7408,6 +7414,143 @@ mod tests {
         assert_eq!(before_room, Ok(Some(PresentReply::Shown)));
     }
 
+    fn batch_client(h: &TestHarness, queue: u64) -> Arc<ClientShared> {
+        let client = h.host.new_client(-1);
+        let mut st = h.host.lock.lock().unwrap();
+        let cl = st.clients.get_mut(&client.id).unwrap();
+        cl.has_context = true;
+        cl.queues.push(Queue {
+            create: QueueInfo {
+                obj_id: queue,
+                submit_offset: 0,
+                complete_offset: RGFX_CONTEXT_ALLOCATIONS_OFFSET,
+                submit_data_size: 0,
+                complete_data_size: 4096,
+            },
+            last_producer: 0,
+            completed: 0,
+            posted_seen: 0,
+        });
+        client
+    }
+
+    #[test]
+    fn submit_batch_checks_every_record_before_posting_and_preserves_queue_order() {
+        for start in [0, RGFX_CONTROL_RING_DATA_SIZE - 32] {
+            let h = TestHarness::new(0, false);
+            let client = batch_client(&h, 37);
+            let ring = h.host.started().ring0_submit();
+            h.host.post_lock.lock().unwrap().produced = start;
+            unsafe {
+                store64(ring.add(K_PRODUCER), start);
+                store64(ring.add(K_CONSUMER), start);
+            }
+            let mut create = message(RGFX_CMD_BUFFER_CREATE, SIZEOF_RgfxBufferCreate);
+            set(&mut create, RgfxBufferCreate_obj_id, 22);
+            let mut records = [object_destroy(11), create, object_destroy(37), object_destroy(44)];
+            for record in &mut records {
+                let len = record.len();
+                set(record, RgfxMsgHeader_size, len as u64);
+                set(record, RgfxMsgHeader_seqno, u64::MAX);
+            }
+            let batch = records.concat();
+            let submit = |data: &[u8], selector| {
+                let rq = gpulink::Request {
+                    op: gpulink::METHOD,
+                    selector,
+                    scalars_out: 1,
+                    struct_in_size: data.len() as u32,
+                    ..Default::default()
+                };
+                let mut rp = gpulink::Reply::default();
+                let rc = h.host.call(&client, -1, &rq, data, &mut rp, &mut Vec::new());
+                (rc, rp.out[0])
+            };
+            let mut bad = batch.clone();
+            let last = bad.len() - records[3].len() + SIZEOF_RgfxMsgHeader;
+            bad[last..last + 8].copy_from_slice(&(1u64 << RGFX_CONTEXT_OBJ_ID_SHIFT).to_le_bytes());
+            assert_eq!(submit(&bad, kRgfxAccelMethodSubmitBatch).0, K_IO_RETURN_BAD_ARGUMENT);
+            assert_eq!(
+                submit(&bad[last - SIZEOF_RgfxMsgHeader..], kRgfxAccelMethodSubmitBatch).0,
+                K_IO_RETURN_BAD_ARGUMENT
+            );
+            assert_eq!(submit(&batch[..SIZEOF_RgfxMsgHeader], kRgfxAccelMethodSubmitBatch).0, K_IO_RETURN_BAD_ARGUMENT);
+            assert_eq!(unsafe { load64(ring.add(K_PRODUCER)) }, start);
+            assert_eq!(h.host.lock.lock().unwrap().clients[&client.id].queues.len(), 1);
+            assert_eq!(submit(&batch, kRgfxAccelMethodSubmitBatch), (K_IO_RETURN_SUCCESS, 4));
+            assert!(h.host.lock.lock().unwrap().clients[&client.id].queues.is_empty());
+            // Single submissions derive the size from the packet and ignore the caller's sequence.
+            let mut single = records[1].clone();
+            set(&mut single, RgfxMsgHeader_size, 0);
+            assert_eq!(submit(&single, kRgfxAccelMethodSubmit), (K_IO_RETURN_SUCCESS, 5));
+            let mut seen = Vec::new();
+            h.dev.drain_control(|_, _, bytes| seen.push(bytes.to_vec()));
+            let mut expected = records.to_vec();
+            expected.push(records[1].clone());
+            for (i, record) in expected.iter_mut().enumerate() {
+                set(record, RgfxMsgHeader_seqno, i as u64 + 1);
+            }
+            assert_eq!(seen, expected);
+        }
+    }
+
+    #[test]
+    #[ignore = "release-mode host microbenchmark, no GPU or socket time"]
+    fn submit_batch_cost() {
+        // Exclude time descheduled on a shared test host.
+        let cpu_ns = || {
+            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) }, 0);
+            ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+        };
+        let h = TestHarness::new(0, false);
+        // A live queue must be checked but is never itself being destroyed.
+        let client = batch_client(&h, 100);
+        let ring = h.host.started().ring0_submit();
+        // The mock consumer stays awake and immediately acknowledges each batch.
+        unsafe { store32(ring.add(K_CONSUMER_IDLE), 0) };
+        for (creates, count) in [(false, 1), (false, 64), (true, 64)] {
+            let mut batch = Vec::new();
+            for id in 1..=count {
+                let mut msg = if creates {
+                    let mut msg = message(RGFX_CMD_BUFFER_CREATE, SIZEOF_RgfxBufferCreate);
+                    set(&mut msg, RgfxBufferCreate_obj_id, id);
+                    msg
+                } else {
+                    object_destroy(id)
+                };
+                let len = msg.len();
+                set(&mut msg, RgfxMsgHeader_size, len as u64);
+                batch.extend_from_slice(&msg);
+            }
+            let rq = gpulink::Request {
+                op: gpulink::METHOD,
+                selector: kRgfxAccelMethodSubmitBatch,
+                scalars_out: 1,
+                struct_in_size: batch.len() as u32,
+                ..Default::default()
+            };
+            let mut reply = gpulink::Reply::default();
+            let mut out = Vec::new();
+            let mut samples = [0; 9];
+            for sample in &mut samples {
+                let start = cpu_ns();
+                for _ in 0..20_000 {
+                    let rc = h.host.call(&client, -1, &rq, &batch, &mut reply, &mut out);
+                    assert_eq!((rc, reply.out[0]), (K_IO_RETURN_SUCCESS, count));
+                    unsafe { store64(ring.add(K_CONSUMER), load64(ring.add(K_PRODUCER))) };
+                }
+                *sample = (cpu_ns() - start) / 20_000;
+            }
+            samples.sort_unstable();
+            eprintln!(
+                "{count} {} records: {} ns/batch (median)",
+                if creates { "create" } else { "destroy" },
+                samples[4]
+            );
+        }
+    }
+
     #[test]
     fn full_control_batch_unlocks_posting_until_consumer_advances() {
         let h = TestHarness::new(0, false);
@@ -7429,7 +7572,7 @@ mod tests {
             let mut entry = message(RGFX_CMD_OBJECT_DESTROY, size);
             set(&mut entry, RgfxMsgHeader_size, size as u64);
             let entries = entry.repeat(5);
-            writer.post_run(&entries, 5);
+            writer.post_run(&entries);
             done_tx.send(()).unwrap();
         });
         waiting_rx.recv_timeout(wait).unwrap();

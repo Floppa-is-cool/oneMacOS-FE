@@ -9,6 +9,10 @@ hooks file checked against the pinned plug-in source; **not run in a guest**.
 
 iKernel and its GPU host classify `WindowServer` as a compositor at exec, on QoS workers and when a GPU client connects. This uses the existing normal CFS compositor profile. The native queue priority follows the deadline submission switch. See the [SM-X520 checks](../fe/FE11.md) for timing evidence to collect.
 
+The IOKit method path keeps up to 16 scalar values on the stack. GPULink can receive the header and payload directly into separate buffers in a single `recvmsg`. The current request bounds the payload even if a reused allocation is larger. Single control submissions borrow their request until the ring has its own copy. The GPU host checks the entire batch before posting. It scans for tracked queue destruction under one client lock per run and releases that lock before waiting for ring space. Contiguous runs that fit use one copy and fresh sequence numbers. Ring wrap and backpressure retain the record-by-record path.
+
+For SM-X520, compare the [FE 10 observations](../fe/FE10-RESEARCH.md#gpu-and-frame-timing) with the same active gesture. Three reports share the monotonic clock in microseconds. Subtract the SwapEnd maximum gap from `peak gap ended us` to locate the interval (zero indicates no peak). Find the overlapping WindowServer completion window using `window ended us` and the reported duration. Delivery delay includes any later encoder work on split buffers. Each `KMS us` line starts with an absolute commit time followed by successive deltas. The kernel display commit and the physical refresh can occur at different times. These fields reuse existing timestamps.
+
 ## Automatic profile graphics
 
 Unlisted phones using an automatic profile take the native iKernel path. The guest's Reims Metal bundle
