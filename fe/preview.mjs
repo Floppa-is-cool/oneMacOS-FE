@@ -32,7 +32,7 @@ function tour() {
     }
     port1.postMessage(JSON.stringify(demo));
   };
-  window.postMessage("FE11", "*", [port2]);
+  window.postMessage("FE12", "*", [port2]);
 }
 
 const page = read("index.html").toString()

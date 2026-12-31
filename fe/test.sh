@@ -18,8 +18,21 @@ case "$1" in
     ro.product.model) echo "${MODEL-SM-X520}" ;;
     ro.product.device) echo "${DEVICE-gts10fewifi}" ;;
     ro.soc.model) echo "${SOC-s5e8855}" ;;
+    init.svc.cameraserver|init.svc.wificond|init.svc.netd|init.svc.bluetooth)
+        if [ -f "$ONEIOS_TEST_ROOT/stopped.${1#init.svc.}" ]; then echo stopped; else echo running; fi ;;
 esac
 PROPS
+cat >"$T/bin/setprop" <<'PROPS'
+#!/bin/sh
+[ "$1" = ctl.stop ] || exit 1
+touch "$ONEIOS_TEST_ROOT/stopped.$2"
+PROPS
+chmod 755 "$T/bin/setprop"
+mkdir -p "$T/system/etc/init" "$T/proc"
+echo 'MemAvailable: 8192000 kB' >"$T/proc/meminfo"
+for service in cameraserver wificond netd bluetooth; do
+    echo "service $service /system/bin/$service" >>"$T/system/etc/init/fe.rc"
+done
 cat >"$R/bin/xnuhost" <<'HOST'
 #!/bin/sh
 [ "$1" = --host-info ] || exit 42
@@ -48,6 +61,12 @@ reject() {
 }
 check >"$T/log"
 grep -Fx 'FE PREFLIGHT OK' "$T/log"
+ONEIOS_TEST_ROOT="$T" sh runtime/scripts/oneios_switch.sh --takeover-stops >"$T/stops.log"
+[ -f "$T/stopped.cameraserver" ]
+for service in wificond netd bluetooth; do
+    [ ! -e "$T/stopped.$service" ] || { echo "unexpected service stop: $service"; exit 1; }
+done
+echo 'FE service policy passed'
 reject MODEL=SM-X620
 reject DEVICE=a56x
 reject SOC=

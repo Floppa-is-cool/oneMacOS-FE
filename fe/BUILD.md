@@ -1,4 +1,6 @@
 # Building the FE 7 app with the paired 0.1.125-fe7 runtime
+> For FE 12 use [the build and rollback instructions](FE12.md#build).
+>
 > For FE 11 follow [the trial instructions](FE11.md#building-a-matched-trial). Include `-A fe/android/assets` on the controller's `aapt2 link` command to package the offline launcher.
 >
 > For FE 10 use [the trial build instructions](FE10.md#build-and-verification). The FE 7 commands below describe the tagged FE 7 sources.

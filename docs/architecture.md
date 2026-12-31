@@ -1,6 +1,6 @@
 # Architecture
 
-The [SM-X520 macOS trial](../fe/FE11.md#android-switcher) uses a local WebView for the switcher.
+The [SM-X520 macOS trial](../fe/FE12.md) uses a local WebView for the switcher.
 The Android activity owns the setup state, safety checks, credentials and fixed root operations.
 
 How OneiOS runs iOS 27 next to One UI, and which part does what. Detail lives in the per-part docs linked below.
