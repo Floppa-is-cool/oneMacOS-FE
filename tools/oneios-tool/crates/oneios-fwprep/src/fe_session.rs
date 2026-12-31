@@ -2,13 +2,72 @@
 //! One explicit Wi-Fi join, held in memory during the Android framework shutdown.
 use crate::util::{errorf, Result};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixListener;
-use std::time::Duration;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-pub(crate) fn serve() -> Result<()> {
-    let result = relay();
+pub(crate) fn serve(worker: bool) -> Result<()> {
+    let result = if worker { relay() } else { launch() };
     result.map_err(|_| errorf!("FE Wi-Fi setup expired or unavailable"))
+}
+
+// FE 11 left a bound pathname with no listener (ECONNREFUSED) after the
+// Android app disappeared. Move the listener and touch hold into a new
+// session. Never keep the app's output pipes or require a live su client.
+fn launch() -> io::Result<()> {
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(["fwprep", "fe-wifi-once", "--worker"])
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe and acts on the new child only.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    let mut output = child.stdout.take().unwrap();
+    let mut ack = [0];
+    if let Err(e) = wait_readable(&output, Duration::from_secs(10)).and_then(|_| output.read_exact(&mut ack)) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
+    let touch = match ack[0] {
+        0 => "touch unavailable",
+        1 => "touch held",
+        _ => return Err(io::ErrorKind::InvalidData.into()),
+    };
+    writeln!(io::stdout(), "@@JOIN-READY {touch}")
+}
+
+fn wait_readable(file: &impl AsRawFd, limit: Duration) -> io::Result<()> {
+    let mut poll = libc::pollfd { fd: file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    let deadline = Instant::now() + limit;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now()).as_millis();
+        if left == 0 {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        // SAFETY: the borrowed descriptor outlives this call.
+        match unsafe { libc::poll(&mut poll, 1, left.min(i32::MAX as u128) as i32) } {
+            1 if poll.revents & libc::POLLIN != 0 => return Ok(()),
+            1 => return Err(io::ErrorKind::BrokenPipe.into()),
+            0 => return Err(io::ErrorKind::TimedOut.into()),
+            _ => {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+    }
 }
 
 // Keep the native digitizer open across the gap between Android's last
@@ -26,19 +85,24 @@ fn hold_touch() -> Option<std::fs::File> {
 fn relay() -> io::Result<()> {
     // The launcher has verified the root-owned 0700 stage and set umask 077.
     let listener = UnixListener::bind(".fe-wifi-once")?;
-    let _digitizer = hold_touch();
+    let digitizer = hold_touch();
     let mut packet = [0u8; 106];
     let result: io::Result<_> = (|| {
-        io::stdin().read_exact(&mut packet)?;
-        println!("@@JOIN-READY {}", if _digitizer.is_some() { "touch held" } else { "touch unavailable" });
+        // Avoid copying the secret into Rust's buffered stdin. Release the
+        // last inherited app pipe before reporting readiness to the parent.
+        let mut input = std::fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
+        let null = std::fs::File::open("/dev/null")?;
+        // SAFETY: this dedicated worker owns stdin and never reads it again.
+        if unsafe { libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        input.read_exact(&mut packet)?;
+        drop(input);
+        io::stdout().lock().write_all(&[u8::from(digitizer.is_some())])?;
         io::stdout().flush()?;
-        let mut poll = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         // The switch repeats the GPU and integrity gates before it stops Android.
         // Leave headroom for those checks while still bounding an abandoned request.
-        // SAFETY: one valid descriptor, owned here for the entire call.
-        if unsafe { libc::poll(&mut poll, 1, 120_000) } != 1 {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
+        wait_readable(&listener, Duration::from_secs(120))?;
         listener.set_nonblocking(true)?;
         let (mut client, _) = listener.accept()?;
         let mut peer = libc::ucred { pid: 0, uid: !0, gid: !0 };

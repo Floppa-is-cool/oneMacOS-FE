@@ -23,6 +23,7 @@ final class Stage implements AutoCloseable {
     private static final String FE8_LIST = "cd9a789a72de17af68370b071002280ad3323c668fd21f627ca8f2abecb2e8a1";
     private static final String FE9_LIST = "d1853cafbb7c7625fbbb749795eaab620917184236a48054cf66dfe991687f9d";
     private static final String FE10_LIST = "af7773cd1f2a230da716ddab287c6e7533366c6b7b9b2e01b259cbce8f241460";
+    private static final String FE11_LIST = "57693c0e5d297d9663036746ee2c5c20cf8113a9cc7d7404c0c6905bd6dcd49f";
     private static final String ROOT =
         "set -eu\numask 077\n[ \"$(id -u)\" = 0 ] || { echo 'Temporary root required'; exit 2; }\n"
         + "[ \"$(getprop ro.product.model):$(getprop ro.product.device)\" = SM-X520:gts10fewifi ] || exit 2\n"
@@ -73,7 +74,7 @@ final class Stage implements AutoCloseable {
         boolean old = rollback && (path.equals("runtime.sha256") || path.equals("runtime/runtime.json")
             || path.equals("runtime/bin/xnuhost") || path.equals("runtime/bin/oneios-tool")
             || path.equals("runtime/bin/ikernel") || path.equals("runtime/bin/ikernel-gpuhost")
-            || path.equals("runtime/NOTICE"));
+            || path.equals("runtime/lib/x520.conf") || path.equals("runtime/NOTICE"));
         ZipEntry e = zip.getEntry((old ? "assets/fe7/" : "assets/fe/") + path);
         if (e == null || e.isDirectory() || e.getSize() < 0)
             throw new IOException("Missing asset " + path);
@@ -148,7 +149,7 @@ final class Stage implements AutoCloseable {
     // The existing installer replaces runtime/ only. Never remove the guest or scratch directory.
     private String upgrade(String priorList) {
         if (priorList.equals(list)) return "";
-        String undoBluetooth = rollback && priorList.equals(Pins.LIST)
+        String undoBluetooth = rollback && (priorList.equals(Pins.LIST) || priorList.equals(FE11_LIST))
             ? "[ ! -L runtime/bin ] && [ ! -L runtime/bin/oneios-tool ] && [ ! -L ikernel-macos-root ] || exit 2\n"
                 + "if [ -f ikernel-macos-root/sbin/launchd ]; then\n"
                 + " ./runtime/bin/oneios-tool fwprep fe-mac-jobs ikernel-macos-root --disable-bluetooth\nfi\n"
@@ -170,10 +171,10 @@ final class Stage implements AutoCloseable {
         String fresh = "if [ ! -e \"$s\" ] && [ ! -L \"$s\" ]; then\n"
                 + " if pidof xnuhost ikernel >/dev/null; then exit 2; fi\n"
                 + " mkdir -m 700 \"$s\"\n" + ENTER + " echo " + list + " > .fe-owner\nfi\n";
-        String migrate = rollback ? upgrade(Pins.LIST) + upgrade(FE8_LIST) + upgrade(FE9_LIST) + upgrade(FE10_LIST)
+        String migrate = rollback ? upgrade(Pins.LIST) + upgrade(FE8_LIST) + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST)
                 : upgrade(FE2_LIST) + upgrade(FE3_LIST) + upgrade(FE4_LIST) + upgrade(FE5_LIST)
                 + upgrade(FE6_PREVIEW_LIST) + upgrade(FE6_LIST) + upgrade(FE7_LIST) + upgrade(FE8_LIST)
-                + upgrade(FE9_LIST) + upgrade(FE10_LIST);
+                + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST);
         String status = run(ROOT + (rollback ? "" : fresh) + ENTER + IDLE + migrate + owner
                 + "if [ -e .fe-installed ]; then echo '@@INSTALLED'; fi\necho '@@STAGE'",
             "@@STAGE");
@@ -232,8 +233,7 @@ final class Stage implements AutoCloseable {
         // The helper holds the touchscreen open until the native reader starts.
         // Its only credential input is stdin. The socket holds no data on disk.
         String serve = checked + "if [ -S .fe-wifi-once ] && [ ! -L .fe-wifi-once ]; then unlink .fe-wifi-once; fi\n"
-            // Like the switch shell, keep this bounded Android-side helper outside the app's
-            // process group during shutdown. The host and guest retain their session limits.
+            // The verified helper starts a separate session before the switch.
             + "trap '' HUP\n"
             + "if [ -w /sys/fs/cgroup/cgroup.procs ]; then echo $$ > /sys/fs/cgroup/cgroup.procs || echo 'Cannot isolate session helper'; fi\n"
             + "exec ./runtime/bin/oneios-tool fwprep fe-wifi-once\n";
@@ -250,6 +250,8 @@ final class Stage implements AutoCloseable {
                 line = stream.readLine();
                 if (line == null) throw new IOException("Session handoff failed before switching");
             } while (!line.startsWith("@@JOIN-READY "));
+            if (!relay.waitFor(10, java.util.concurrent.TimeUnit.SECONDS) || relay.exitValue() != 0)
+                throw new IOException("Session helper did not detach. One UI is still active.");
             report.accept(line.endsWith("touch held") ? "Touchscreen held open" : "Touchscreen hold unavailable");
             run(paired + IDLE + "sh " + H + " switch " + versionCode + " 1 takeover ikernel-metal", "@@OK switch");
         } catch (Exception ex) {
@@ -300,7 +302,7 @@ final class Stage implements AutoCloseable {
                 + "|wifi control: (join done: associated|DHCP acquisition failed|DHCP lease( refused| [0-9]+s)|link down|join failed(: status [0-9]+ code [0-9]+)?|join could not start(: errno [0-9]+)?|join: no result in [0-9]+ s)"
                 + "|bt: (listening|cannot listen|off|com[.]apple[.]uart[.](sk[.])?bluetooth connected|guest client connected(; controller ready)?|init ok|HCI open failed|initial HCI Reset failed|controller did not become ready)"
                 + "|input: first (touch frame from /dev/input/event[0-9]+ sent to guest|contact detected on /dev/input/event[0-9]+( via slot query)?)"
-                + "|input: touchscreen reconnected on /dev/input/event[0-9]+"
+                + "|input: touchscreen reconnected on /dev/input/event[0-9]+|input: released silent touchscreen on wake"
                 + "|input /dev/input/event[0-9]+ is gone|pen: first pointer frame sent to guest)' | head -n 64\n"
                 + " echo 'Recent frame timings in order'\n"
                 + " recent | LC_ALL=C grep -oE '(peak gap ended us [0-9]+, )?GPU presents [0-9]+ attempted [0-9]+ ok [0-9]+ failed, IDFB [0-9]+ publications, [0-9]+ coalesced, queue [0-9]+ max-us, present [0-9]+ max-us, SwapBegin [0-9]+ paced [0-9]+ timed out, SwapEnd [0-9]+ >12[.]5ms, [0-9]+ max-us"

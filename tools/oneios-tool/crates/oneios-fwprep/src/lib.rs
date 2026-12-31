@@ -60,7 +60,8 @@ pub fn dispatch(args: &[String]) -> Result<()> {
         "data" => data::data_cmd(rest),
         "decrypt" => image::decrypt_cmd(rest),
         "job" => launchd::job_cmd(rest),
-        "fe-wifi-once" if rest.is_empty() => fe_session::serve(),
+        "fe-wifi-once" if rest.is_empty() => fe_session::serve(false),
+        "fe-wifi-once" if rest == ["--worker"] => fe_session::serve(true),
         "fe-mac-jobs" if rest.len() == 1 || (rest.len() == 2 && rest[1] == "--disable-bluetooth") => {
             let root = std::path::Path::new(&rest[0]);
             if root.is_symlink() || !launchd::is_mac(root) {
