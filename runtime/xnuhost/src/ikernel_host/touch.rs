@@ -1149,14 +1149,18 @@ impl InputDevices {
         if !self.fe || (current.is_some() && !refresh) {
             return false;
         }
-        let Some(device) = open() else { return false };
-        logi!("ikernel: input: touchscreen reconnected on {}", device.path);
-        // A failed refresh must leave the existing reader and side keys intact.
+        // Only a deliberate Side wake with no contact can refresh a live FE
+        // device. Drop the silent handle first: overlapping evdev opens keep
+        // the driver's user count above zero and cannot retrigger first-open.
         if let Some(i) = current {
-            self.devices[i] = device;
-        } else {
-            self.devices.push(device);
+            self.devices.remove(i);
+            logi!("ikernel: input: released silent touchscreen on wake");
         }
+        // Rebuild pollfds even when the device vanished. The directory
+        // watch and Side reader remain available for the next reconnect.
+        let Some(device) = open() else { return current.is_some() };
+        logi!("ikernel: input: touchscreen reconnected on {}", device.path);
+        self.devices.push(device);
         true
     }
 }
@@ -2316,11 +2320,17 @@ pub(crate) mod tests {
         let open = || Some(device(Some(Touch::new(axis, axis))));
         assert!(input.reconnect(false, open));
         assert!(!input.reconnect(false, || panic!("already connected")));
-        let old = input.devices[1].fd.as_raw_fd();
-        assert!(!input.reconnect(true, || None));
-        assert_eq!(input.devices[1].fd.as_raw_fd(), old);
-        assert!(input.reconnect(true, open));
-        assert_ne!(input.devices[1].fd.as_raw_fd(), old);
+        let (old, mut observer) = std::os::unix::net::UnixStream::pair().unwrap();
+        observer.set_nonblocking(true).unwrap();
+        input.devices[1].fd = old.into();
+        assert!(input.reconnect(true, || {
+            use std::io::Read;
+            assert_eq!(observer.read(&mut [0]).unwrap(), 0, "old fd still open");
+            None
+        }));
+        assert_eq!(input.devices.len(), 1);
+        assert_eq!(input.devices[0].fd.as_raw_fd(), key);
+        assert!(input.reconnect(false, open));
         let mut fds = Vec::new();
         rebuild_pollfds(&input, -1, &mut fds);
         assert_eq!(fds.len(), 3);
