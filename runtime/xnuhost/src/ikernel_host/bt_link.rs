@@ -239,8 +239,51 @@ impl BtConfig {
     }
 }
 
-fn mac_text(a: &[u8; 6]) -> String {
-    a.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
+// Emit each event type once per peer, outside the HAL callback. No device
+// addresses, key material, advertisement data or command parameters.
+#[derive(Default)]
+struct PeerEvidence(HashSet<&'static str>);
+
+impl PeerEvidence {
+    fn note(&mut self, stage: &'static str) {
+        if self.0.insert(stage) {
+            logi!("ikernel: bt: stage {}", stage);
+        }
+    }
+
+    fn command(&mut self, cmd: &[u8]) {
+        self.note("command sent");
+        match cmd {
+            [0x0c, 0x20, 2, 1, _] | [0x42, 0x20, 6, 1, _, _, _, _, _] => self.note("LE scan requested"),
+            [0x01, 0x04, 5, _, _, _, _, _] => self.note("Classic inquiry requested"),
+            _ => {}
+        }
+    }
+
+    // Called after writing a complete H4 frame to the guest socket. The
+    // bridge's own Reset responses are consumed before they enter the queue.
+    fn forwarded(&mut self, frame: &[u8]) {
+        let [H4_EVENT, code, len, data @ ..] = frame else { return };
+        if usize::from(*len) != data.len() {
+            return;
+        }
+        match (*code, data) {
+            (0x0e, [_, 0x03, 0x0c, 0]) => self.note("guest reset complete"),
+            (0x0e, [_, 0x01, 0x10, 0, ..]) if *len == 12 => self.note("version read"),
+            (0x3e, [0x02, 1..=25, ..]) if *len >= 12 => self.note("LE advertisement"),
+            (0x3e, [0x0b, 1..=15, ..]) if *len >= 18 => self.note("LE advertisement"),
+            (0x3e, [0x0d, 1..=10, ..]) if *len >= 26 => self.note("LE advertisement"),
+            (0x3e, [0x01, 0, ..]) if *len == 19 => self.note("LE connected"),
+            (0x3e, [0x0a | 0x29, 0, ..]) if *len >= 31 => self.note("LE connected"),
+            (0x02 | 0x22, [1..=18, ..]) if *len >= 15 => self.note("Classic inquiry result"),
+            (0x2f, [1, ..]) if *len == 255 => self.note("Classic inquiry result"),
+            (0x03, [0, .., 1, _]) if *len == 11 => self.note("Classic connected"),
+            (0x36, [0, ..]) if *len == 7 => self.note("Classic SSP complete"),
+            (0x08, [0, _, _, 1 | 2]) | (0x59, [0, _, _, 1 | 2, _]) => self.note("encrypted"),
+            (0x05, [0, _, _, _]) => self.note("disconnected"),
+            _ => {}
+        }
+    }
 }
 
 fn format_cmd_tag(kind: u8, payload: &[u8]) -> String {
@@ -405,7 +448,7 @@ impl BtServer {
         let from_efs = hci::bt_address(DEFAULT_ADDR_PATH);
         let address = from_efs.unwrap_or(FALLBACK_BT_MAC);
         if from_efs.is_none() {
-            logi!("ikernel: bt: {} not read; using fallback address {}", DEFAULT_ADDR_PATH, mac_text(&address));
+            logi!("ikernel: bt: {} not read; using fallback address", DEFAULT_ADDR_PATH);
         }
         Self::start_with(cfg, hci_hidl::open_hidl, address, label)
     }
@@ -440,12 +483,7 @@ impl BtServer {
         let stopped = Arc::new(AtomicBool::new(false));
         let stopped_t = stopped.clone();
         let cfg_t = cfg.clone();
-        logi!(
-            "ikernel: bt: listening on {} ({}, address {}); HAL opened lazily on client connect",
-            cfg.socket_path,
-            backend_label,
-            mac_text(&address)
-        );
+        logi!("ikernel: bt: listening on {} ({}); HAL opened lazily on client connect", cfg.socket_path, backend_label);
         let thread = std::thread::Builder::new()
             .name("xh-ik-bt".into())
             .spawn(move || serve_loop(listener, stop_rx, stopped_t, factory, cfg_t))
@@ -615,6 +653,7 @@ fn send_internal_reset(
 }
 
 fn serve_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, factory: HciFactory, cfg: &BtConfig) {
+    logi!("ikernel: bt: stage peer accepted");
     let Ok(rx_wake) = make_eventfd() else {
         return;
     };
@@ -691,6 +730,7 @@ fn serve_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, factory: HciF
             Ok(()) => continue,
             Err(WaitError::Failed) => break state,
             Err(WaitError::Cancelled) => {
+                logi!("ikernel: bt: stage open cancelled");
                 hci.close();
                 return;
             }
@@ -701,6 +741,7 @@ fn serve_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, factory: HciF
         hci.close();
         return;
     }
+    logi!("ikernel: bt: stage HAL initialized");
     if cfg.reset_on_open {
         if let Err(reason) = send_internal_reset(&hci, &shared, rx_wake_fd, stop_fd, peer.as_raw_fd(), RESET_WAIT_MS) {
             if matches!(reason, WaitError::Failed) {
@@ -724,10 +765,11 @@ fn serve_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, factory: HciF
     let mut guest_cmds: u64 = 0;
     let mut cmd_trace: Vec<String> = Vec::with_capacity(INIT_TRACE_MAX);
     let mut init_logged = false;
+    let mut evidence = PeerEvidence::default();
 
     'session: while !stopped.load(Ordering::Acquire) {
         // Flush any controller->guest frames already queued before sleeping in poll.
-        if !flush_rx_queue(peer.as_raw_fd(), stop_fd, stopped, &shared) {
+        if !flush_rx_queue(peer.as_raw_fd(), stop_fd, stopped, &shared, &mut evidence) {
             break;
         }
         if shared.lock().unwrap_or_else(|e| e.into_inner()).state != HciState::On {
@@ -753,7 +795,7 @@ fn serve_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, factory: HciF
         }
         if fds[1].revents != 0 {
             drain_eventfd(rx_wake.as_raw_fd());
-            if !flush_rx_queue(peer.as_raw_fd(), stop_fd, stopped, &shared) {
+            if !flush_rx_queue(peer.as_raw_fd(), stop_fd, stopped, &shared, &mut evidence) {
                 break;
             }
         }
@@ -796,6 +838,8 @@ fn serve_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, factory: HciF
                     if kind == H4_COMMAND || rc == -libc::ENOTCONN {
                         break 'session;
                     }
+                } else if kind == H4_COMMAND {
+                    evidence.command(&payload);
                 }
                 if !init_logged && guest_cmds == INIT_TRACE_MAX as u64 {
                     init_logged = true;
@@ -804,7 +848,7 @@ fn serve_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, factory: HciF
                         (st.ev_trace.join(","), st.diag_acl_dropped, st.pre_reset_dropped)
                     };
                     logi!(
-                        "ikernel: bt: init ok ({} cmds=[{}]; evs=[{}]; diag-acl-dropped {}, pre-reset-dropped {})",
+                        "ikernel: bt: stage command threshold ({} cmds=[{}]; evs=[{}]; diag-acl-dropped {}, pre-reset-dropped {})",
                         guest_cmds,
                         cmd_trace.join(","),
                         evs,
@@ -861,7 +905,13 @@ fn reset_and_close(hci: &Hci, shared: &Mutex<PeerShared>, wake_fd: RawFd) {
     hci.close();
 }
 
-fn flush_rx_queue(peer_fd: RawFd, stop_fd: RawFd, stopped: &AtomicBool, shared: &Mutex<PeerShared>) -> bool {
+fn flush_rx_queue(
+    peer_fd: RawFd,
+    stop_fd: RawFd,
+    stopped: &AtomicBool,
+    shared: &Mutex<PeerShared>,
+    evidence: &mut PeerEvidence,
+) -> bool {
     while !stopped.load(Ordering::Acquire) {
         let next = shared.lock().unwrap_or_else(|e| e.into_inner()).rx_queue.pop_front();
         let Some(frame) = next else {
@@ -870,6 +920,7 @@ fn flush_rx_queue(peer_fd: RawFd, stop_fd: RawFd, stopped: &AtomicBool, shared: 
         if !write_all_fd(peer_fd, stop_fd, &frame) {
             return false;
         }
+        evidence.forwarded(&frame);
     }
     false
 }
@@ -881,6 +932,51 @@ mod tests {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     use std::sync::Weak;
+
+    #[test]
+    fn hci_evidence_requires_a_successful_reply_and_separates_discovery_from_links() {
+        let mut seen = PeerEvidence::default();
+        seen.command(&[0x0c, 0x20, 2, 0, 0]);
+        seen.forwarded(&[H4_EVENT, 0x0e, 4, 1, 0x03, 0x0c, 1]); // rejected Reset
+        seen.forwarded(&[H4_EVENT, 0x3e, 12, 0x02, 1]); // truncated report
+        seen.forwarded(&[H4_EVENT, 0x3e, 2, 0x01, 0]); // truncated LE link
+        seen.forwarded(&[H4_EVENT, 0x36, 7, 5, 0, 0, 0, 0, 0, 0]); // failed SSP
+        assert_eq!(seen.0, HashSet::from(["command sent"]));
+        seen.command(&[0x42, 0x20, 6, 1, 0, 0, 0, 0, 0]);
+        seen.command(&[0x01, 0x04, 5, 0, 0, 0, 0, 0]);
+        seen.forwarded(&[H4_EVENT, 0x0e, 4, 1, 0x03, 0x0c, 0]);
+        let event = |code, len, prefix: &[u8]| {
+            let mut frame = vec![H4_EVENT, code, len];
+            frame.extend_from_slice(prefix);
+            frame.resize(3 + usize::from(len), 0);
+            frame
+        };
+        seen.forwarded(&event(0x0e, 12, &[1, 0x01, 0x10, 0]));
+        seen.forwarded(&event(0x3e, 12, &[0x02, 1]));
+        seen.forwarded(&event(0x3e, 26, &[0x0d, 1]));
+        seen.forwarded(&event(0x22, 15, &[1]));
+        assert_eq!(
+            seen.0,
+            HashSet::from([
+                "command sent",
+                "guest reset complete",
+                "version read",
+                "LE scan requested",
+                "Classic inquiry requested",
+                "LE advertisement",
+                "Classic inquiry result"
+            ])
+        );
+        seen.forwarded(&event(0x3e, 19, &[0x01, 0]));
+        seen.forwarded(&event(0x03, 11, &[0, 1, 0, 0, 0, 0, 0, 0, 0, 1]));
+        seen.forwarded(&event(0x08, 4, &[0, 1, 0, 1]));
+        assert!(
+            seen.0.contains("LE connected") && seen.0.contains("Classic connected") && seen.0.contains("encrypted")
+        );
+        assert!(!seen.0.contains("Classic SSP complete"));
+        seen.forwarded(&event(0x36, 7, &[0]));
+        assert!(seen.0.contains("Classic SSP complete"));
+    }
 
     #[test]
     fn h4_framer_reports_bad_headers_and_resynchronizes_after_oversize() {

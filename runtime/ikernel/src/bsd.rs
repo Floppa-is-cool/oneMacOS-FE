@@ -558,7 +558,7 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
             b"/dev/idroid-mic-demand" => return open_microphone(lflags, true),
             b"/dev/btwake" if crate::bt::is_available() => return crate::bt::open_wake(lflags),
             b"/dev/cu.bluetooth" | b"/dev/uart.bluetooth" | b"/dev/bt-hci" if crate::bt::is_available() => {
-                return crate::bt::open_device(lflags)
+                return crate::bt::open_device(host_path, lflags)
             }
             b"/dev/cu.gps" | b"/dev/uart.gps" | b"/dev/tty.gps" | b"/dev/gnss" if crate::gnss::is_available() => {
                 return crate::gnss::open_device(host_path, lflags)
@@ -976,6 +976,7 @@ fn duplicated(from: c_int, to: c_int, clofork: bool) -> Sys {
         bsd_net::necp_duplicated(from, to, clofork);
         fsevents::fd_duplicated(from, to);
         crate::fairplay_keys::fd_duplicated(from, to);
+        crate::bt::fd_duplicated(from, to);
     }
     host(to)
 }
@@ -1117,7 +1118,9 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
             42 | 76 => file_advice(fd, cmd, arg),
             50 | 102 => {
                 let mut guest = [0; path::kMax];
-                if !fd_guest_path(fd, &mut guest) {
+                if let Some(device) = crate::bt::serial_path(fd) {
+                    crate::global::copy_cstr(&mut guest, device.to_bytes());
+                } else if !fd_guest_path(fd, &mut guest) {
                     return Sys::fail(d::EBADF_);
                 }
                 let len = cbuf(&guest).to_bytes().len().min(1023);
@@ -1186,11 +1189,23 @@ unsafe fn do_getdirentries64(a: &[u64]) -> Sys {
     Sys::ok(n as u64)
 }
 
+fn serial_fstat(fd: c_int, st: &mut libc::stat, out: &mut d::stat64_) -> bool {
+    if st.st_mode & S_IFMT != S_IFSOCK || !crate::bt::serial_path(fd).is_some_and(|dev| crate::bt::stat_device(dev, st))
+    {
+        return false;
+    }
+    d::stat_from_linux(st, out);
+    true
+}
+
 unsafe fn do_fstat(fd: c_int, out: u64) -> Sys {
     guest_stat_result(out, |out| unsafe {
         let mut st = zeroed::<libc::stat>();
         if fstat(fd, &mut st) != 0 {
             return Sys::fail(d::err(errno()));
+        }
+        if serial_fstat(fd, &mut st, out) {
+            return Sys::ok(0);
         }
         let mut hp_buf = [0; path::kMax];
         let file_type = st.st_mode & S_IFMT;
@@ -1521,14 +1536,12 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
                         return Sys::fail(d::EFAULT_);
                     }
                     let nul = name.iter().position(|&b| b == 0).unwrap_or(96);
-                    if &name[..nul] == crate::bt::kCtlUartName && crate::bt::is_available() {
-                        guest_put!(arg, crate::bt::kCtlUartId);
-                    } else if &name[..nul] == crate::bt::kCtlSkName {
-                        if crate::bt::is_available() {
-                            guest_put!(arg, crate::bt::kCtlSkId);
-                        } else {
-                            return Sys::fail(d::ENOENT_);
-                        }
+                    if let Some(result) = crate::bt::control_id(&name[..nul]) {
+                        let id = match result {
+                            Ok(id) => id,
+                            Err(e) => return Sys::fail(e),
+                        };
+                        guest_put!(arg, id);
                     } else if &name[..nul] == bsd_net::netsrc::NAME {
                         guest_put!(arg, bsd_net::netsrc::CONTROL_ID);
                     } else if let Some(id) =
@@ -4606,6 +4619,45 @@ mod tests {
             assert_eq!(((page + 8) as *const u64).read(), 4096);
             munmap(gp(page), vm::kPage as usize);
         }
+    }
+
+    #[test]
+    fn bt_serial_stat_and_path_survive_dup_but_not_replacement() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixListener;
+        let path = std::env::temp_dir().join(format!("oneios-bt-stat-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let socket = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        for dev in [c"/dev/uart.bluetooth", c"/dev/cu.bluetooth", c"/dev/bt-hci"] {
+            let fd = crate::bt::open_device_to(&socket, dev, O_RDWR).unwrap();
+            let (_remote, _) = listener.accept().unwrap();
+            let mut linux: libc::stat = unsafe { zeroed() };
+            assert!(crate::bt::stat_device(dev, &mut linux));
+            let mut expected = d::stat64_::default();
+            d::stat_from_linux(&linux, &mut expected);
+            // SAFETY: descriptors and stat buffers belong to this test.
+            unsafe {
+                let alias = do_fcntl(&[fd as u64, 0, 0]);
+                assert_eq!(alias.err, 0);
+                let alias = alias.v0 as c_int;
+                crate::bt::close_fd(fd);
+                assert_eq!(close(fd), 0);
+                assert_eq!(fstat(alias, &mut linux), 0);
+                let mut st = d::stat64_::default();
+                assert!(serial_fstat(alias, &mut linux, &mut st));
+                assert_eq!(st.mode as u32 & S_IFMT, S_IFCHR);
+                assert_eq!((st.ino, st.rdev), (expected.ino, expected.rdev));
+                assert_eq!(crate::bt::serial_path(alias), Some(dev));
+                let other = listener.as_raw_fd();
+                assert_eq!(duplicated(other, dup2(other, alias), false), Sys::ok(alias as u64));
+                assert!(!crate::bt::is_bt_fd(alias));
+                assert_eq!(fstat(alias, &mut linux), 0);
+                assert!(!serial_fstat(alias, &mut linux, &mut st));
+                assert_eq!(linux.st_mode & S_IFMT, S_IFSOCK);
+                assert_eq!(close(alias), 0);
+            }
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

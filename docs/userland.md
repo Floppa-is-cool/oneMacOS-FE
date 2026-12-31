@@ -1,5 +1,7 @@
 # iOS 27 userland for OneiOS
 
+[FE14](../fe/FE14-bt.md) keeps the FE13 Mac job policy below. The Darwin H4 serial aliases preserve their character device identity across open, descriptor duplication and path queries. UART controls still use sockets. Check daemon entry, transport, HAL, guest HCI and accessory actions separately.
+
 For the [FE macOS trial](../fe/FE13.md), preflight can restore the original Bluetooth Mach services when the original guest daemon has valid ARM64 code and the retrying audio plugin is absent. FE 13 requests one start at boot with LaunchOnlyOnce, a 60-second throttle and no KeepAlive. It recognizes FE 11's exact generated on-demand job during upgrade and rollback. Generic Mac pruning still disables the daemon. The controller reads the current cache and plist through `fe-mac-jobs ROOT --bluetooth-status` without changing the guest. The job state alone cannot establish pairing.
 
 The legacy `com.apple.uart.bluetooth` control now connects to the H4 stream and supports serial settings via socket options. The separate `com.apple.uart.sk.bluetooth` path continues to use Skywalk. The transport chosen by an installed Mac guest still needs verification on the SM-X520.

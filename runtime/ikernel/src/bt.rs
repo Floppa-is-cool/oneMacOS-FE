@@ -1003,18 +1003,48 @@ pub fn read_mac(out: &mut [u8; 6]) -> bool {
     false
 }
 
-/// True when xnuhost's `bt.sock` exists on the filesystem.
+/// A Unix socket is required before publishing H4. Do not connect to
+/// probe it, as that would power the controller without a guest client.
 pub fn is_available() -> bool {
     let mut sock = [0u8; path::kMax];
     if !socket_path(&mut sock) {
         return false;
     }
-    // SAFETY: access(F_OK) on NUL-terminated path.
-    unsafe { libc::access(cbuf(&sock).as_ptr(), libc::F_OK) == 0 }
+    // SAFETY: lstat writes the local stat from a NUL-terminated path.
+    unsafe {
+        let mut st: libc::stat = zeroed();
+        libc::lstat(cbuf(&sock).as_ptr(), &mut st) == 0 && st.st_mode & libc::S_IFMT == libc::S_IFSOCK
+    }
 }
 
+// Neither Bluetooth control can fall through to the generic inert control
+// (ID 1). This tells the daemon when no transport can accept the connection.
+pub(crate) fn control_id(name: &[u8]) -> Option<Result<u32, c_int>> {
+    let id = match name {
+        kCtlUartName => {
+            logf!("ikernel: bt: stage UART lookup");
+            kCtlUartId
+        }
+        kCtlSkName => {
+            logf!("ikernel: bt: stage Skywalk lookup");
+            kCtlSkId
+        }
+        _ => return None,
+    };
+    Some(if is_available() {
+        Ok(id)
+    } else {
+        logf!("ikernel: bt: stage transport error %d", d::ENOENT_);
+        Err(d::ENOENT_)
+    })
+}
+
+// Index is the Darwin minor number. Keep the alias used to open the H4
+// stream so stat, fstat and F_GETPATH agree even after a dup.
+const DEVICES: [&CStr; 4] = [c"/dev/uart.bluetooth", c"/dev/cu.bluetooth", c"/dev/btwake", c"/dev/bt-hci"];
+
 pub fn is_device_path(host_path: &CStr) -> bool {
-    matches!(host_path.to_bytes(), b"/dev/cu.bluetooth" | b"/dev/uart.bluetooth" | b"/dev/btwake" | b"/dev/bt-hci")
+    DEVICES.contains(&host_path)
 }
 
 pub fn is_wake_path(host_path: &CStr) -> bool {
@@ -1028,13 +1058,8 @@ pub fn is_bluetoothd(gpath: &CStr) -> bool {
 
 /// Populates a character-device `stat` for `/dev/cu.bluetooth`, `/dev/uart.bluetooth`, `/dev/btwake`, `/dev/bt-hci`.
 pub fn stat_device(host_path: &CStr, st: &mut libc::stat) -> bool {
-    let minor: u64 = match host_path.to_bytes() {
-        b"/dev/uart.bluetooth" => 0,
-        b"/dev/cu.bluetooth" => 1,
-        b"/dev/btwake" => 2,
-        b"/dev/bt-hci" => 3,
-        _ => return false,
-    };
+    let Some(index) = DEVICES.iter().position(|&path| path == host_path) else { return false };
+    let minor = index as u64;
     *st = unsafe { zeroed() };
     st.st_mode = libc::S_IFCHR | 0o666;
     st.st_nlink = 1;
@@ -1088,6 +1113,8 @@ fn connect_bt_sock(sock_path: &CStr, flags: c_int) -> Result<c_int, c_int> {
 #[derive(Clone, Copy)]
 struct BtFdEntry {
     fd: c_int,
+    // PF_SYSTEM controls must retain their socket identity.
+    device: Option<&'static CStr>,
     termios: DarwinBtTermios,
 }
 
@@ -1095,15 +1122,39 @@ static BT_FDS_LOCK: Lock = Lock::new();
 static BT_FDS: Global<Vec<BtFdEntry>> = Global::new(Vec::new());
 static BT_FD_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-fn register_fd(fd: c_int) {
+fn register_fd(fd: c_int, device: Option<&'static CStr>) {
     let _hold = Hold::new(&BT_FDS_LOCK);
     // SAFETY: guarded by BT_FDS_LOCK.
     unsafe {
         let v = &mut *BT_FDS.get();
         v.retain(|e| e.fd != fd);
-        v.push(BtFdEntry { fd, termios: DarwinBtTermios::default() });
+        v.push(BtFdEntry { fd, device, termios: DarwinBtTermios::default() });
         BT_FD_COUNT.store(v.len(), Ordering::Release);
     }
+}
+
+pub fn fd_duplicated(from: c_int, to: c_int) {
+    if from == to || BT_FD_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let _hold = Hold::new(&BT_FDS_LOCK);
+    // SAFETY: guarded by BT_FDS_LOCK. dup2 can also replace a serial fd
+    // with an unrelated file, in which case its old identity must disappear.
+    let entries = unsafe { &mut *BT_FDS.get() };
+    entries.retain(|entry| entry.fd != to);
+    if let Some(entry) = entries.iter().find(|entry| entry.fd == from).copied() {
+        entries.push(BtFdEntry { fd: to, ..entry });
+    }
+    BT_FD_COUNT.store(entries.len(), Ordering::Release);
+}
+
+pub fn serial_path(fd: c_int) -> Option<&'static CStr> {
+    if BT_FD_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let _hold = Hold::new(&BT_FDS_LOCK);
+    // SAFETY: only static strings escape the lock.
+    unsafe { (*BT_FDS.get()).iter().find(|entry| entry.fd == fd)?.device }
 }
 
 /// Fast check whether `fd` is an active guest serial Bluetooth HCI descriptor.
@@ -1727,7 +1778,7 @@ impl SkChannel {
             let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if !st.init_logged && st.tx_cmds >= SK_INIT_TRACE_MAX as u64 {
                 st.init_logged = true;
-                st.log_summary(c"init ok");
+                st.log_summary(c"command threshold");
             }
             error
         }
@@ -2093,7 +2144,7 @@ fn connect_uart(fd: c_int, sock: &CStr) -> Sys {
     if let Err(e) = result {
         return Sys::fail(e);
     }
-    register_fd(fd);
+    register_fd(fd, None);
     crate::bsd_net::control_stream_ready(fd);
     logf!("ikernel: bt: com.apple.uart.bluetooth connected (fd=%d)", fd);
     Sys::ok(0)
@@ -2102,6 +2153,14 @@ fn connect_uart(fd: c_int, sock: &CStr) -> Sys {
 /// Intercepts `connect(fd, &sockaddr_ctl, addr_len)` for both Bluetooth kernel controls.
 /// Returns `None` for all non-BT sockets so `bsd_net.rs` handles them untouched.
 pub fn connect(fd: c_int, addr_ptr: u64, addr_len: u64) -> Option<Sys> {
+    let result = connect_control(fd, addr_ptr, addr_len)?;
+    if result.err != 0 {
+        logf!("ikernel: bt: stage transport error %d", result.err);
+    }
+    Some(result)
+}
+
+fn connect_control(fd: c_int, addr_ptr: u64, addr_len: u64) -> Option<Sys> {
     if addr_len < 12 || !valid_guest_range(addr_ptr, 12) {
         return None;
     }
@@ -3102,14 +3161,20 @@ pub fn open_wake(lflags: c_int) -> Sys {
 }
 
 /// Opens `/dev/cu.bluetooth`, `/dev/uart.bluetooth`, or `/dev/bt-hci`, connecting to `<scratch>/bt.sock`.
-pub fn open_device(lflags: c_int) -> Sys {
+pub fn open_device(device: &CStr, lflags: c_int) -> Sys {
     let mut sock = [0u8; path::kMax];
     if !socket_path(&mut sock) {
         return Sys::fail(d::ENOENT_);
     }
-    match open_device_to(cbuf(&sock), lflags) {
-        Ok(fd) => Sys::ok(fd as u64),
-        Err(e) => Sys::fail(e),
+    match open_device_to(cbuf(&sock), device, lflags) {
+        Ok(fd) => {
+            logf!("ikernel: bt: stage serial open");
+            Sys::ok(fd as u64)
+        }
+        Err(e) => {
+            logf!("ikernel: bt: stage transport error %d", e);
+            Sys::fail(e)
+        }
     }
 }
 
@@ -3142,7 +3207,9 @@ fn proxy_loop(guest_side: c_int, host_side: c_int) {
     let mut shim = HciShim::default();
     let mut buf = [0u8; 4096];
 
-    loop {
+    // A failed send can indicate a half-closed socket. Do not leave this
+    // session polling forever and holding the HAL while the daemon retries.
+    'session: loop {
         let mut fds = [
             libc::pollfd { fd: guest_side, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: host_side, events: libc::POLLIN, revents: 0 },
@@ -3169,13 +3236,13 @@ fn proxy_loop(guest_side: c_int, host_side: c_int) {
             for mut frame in g2h.feed(&buf[..n as usize]) {
                 if let Some(local_ev) = shim.local_answer(&frame) {
                     if !write_all_fd(guest_side, &local_ev) {
-                        break;
+                        break 'session;
                     }
                     continue;
                 }
                 shim.fix_command(&mut frame);
                 if !write_all_fd(host_side, &frame) {
-                    break;
+                    break 'session;
                 }
             }
         } else if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
@@ -3195,7 +3262,7 @@ fn proxy_loop(guest_side: c_int, host_side: c_int) {
             for mut frame in h2g.feed(&buf[..n as usize]) {
                 shim.fix_event(&mut frame);
                 if !write_all_fd(guest_side, &frame) {
-                    break;
+                    break 'session;
                 }
             }
         } else if fds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
@@ -3244,9 +3311,10 @@ fn spawn_proxy(guest_side: c_int, host_side: c_int) -> bool {
 }
 
 /// Connects to `sock_path` (`AF_UNIX`, `SOCK_STREAM`, same-UID verified) and returns the guest-facing socketpair fd.
-pub fn open_device_to(sock_path: &CStr, lflags: c_int) -> Result<c_int, c_int> {
+pub fn open_device_to(sock_path: &CStr, device: &CStr, lflags: c_int) -> Result<c_int, c_int> {
+    let device = DEVICES.into_iter().find(|&path| path == device && !is_wake_path(path)).ok_or(d::ENOENT_)?;
     let fd = serial_proxy(sock_path, lflags)?;
-    register_fd(fd);
+    register_fd(fd, Some(device));
     Ok(fd)
 }
 
@@ -3639,8 +3707,9 @@ mod tests {
         });
 
         let cpath = CString::new(sock_path.display().to_string()).unwrap();
-        let fd = open_device_to(&cpath, libc::O_RDWR | libc::O_CLOEXEC).unwrap();
+        let fd = open_device_to(&cpath, c"/dev/cu.bluetooth", libc::O_RDWR | libc::O_CLOEXEC).unwrap();
         assert!(is_bt_fd(fd));
+        assert_eq!(serial_path(fd), Some(c"/dev/cu.bluetooth"));
 
         // 1. VSC 0xfc01 is answered locally by the shim without hitting the host server.
         let vsc = [H4_COMMAND, 0x01, 0xfc, 0x00];
@@ -3661,6 +3730,7 @@ mod tests {
 
         close_fd(fd);
         assert!(!is_bt_fd(fd));
+        assert_eq!(serial_path(fd), None);
         unsafe { libc::close(fd) };
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -3964,6 +4034,35 @@ mod tests {
     }
 
     #[test]
+    fn serial_failed_send_releases_host_without_waiting_for_guest_eof() {
+        use std::os::fd::IntoRawFd;
+        let (guest, proxy_guest) = UnixStream::pair().unwrap();
+        let (mut host, proxy_host) = UnixStream::pair().unwrap();
+        guest.shutdown(std::net::Shutdown::Read).unwrap();
+        host.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        let worker = std::thread::spawn(move || proxy_loop(proxy_guest.into_raw_fd(), proxy_host.into_raw_fd()));
+        host.write_all(&[H4_EVENT, 0x0e, 4, 1, 0x03, 0x0c, 0]).unwrap();
+        assert_eq!(host.read(&mut [0u8]).unwrap(), 0);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn both_controls_require_a_socket_without_opening_the_hal() {
+        let _guard = SK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (path, listener) = skywalk_listener("control-lookup");
+        assert_eq!(control_id(kCtlUartName), Some(Ok(kCtlUartId)));
+        assert_eq!(control_id(kCtlSkName), Some(Ok(kCtlSkId)));
+        assert_eq!(control_id(b"other"), None);
+        assert!(!poll_readable(listener.as_raw_fd(), 0));
+        drop(listener);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"stale").unwrap();
+        assert_eq!(control_id(kCtlUartName), Some(Err(d::ENOENT_)));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(control_id(kCtlSkName), Some(Err(d::ENOENT_)));
+    }
+
+    #[test]
     fn uart_control_replaces_only_the_placeholder_and_carries_h4() {
         let _guard = SK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (path, listener) = skywalk_listener("uart-control");
@@ -3990,6 +4089,7 @@ mod tests {
         assert_eq!(connect_to(fd, &addr), Some(Sys::ok(0)));
         assert!(!crate::bsd_net::is_control_fd(fd));
         assert!(is_bt_fd(fd));
+        assert_eq!(serial_path(fd), None);
         assert_eq!(connect_to(fd, &addr), Some(Sys::fail(d::EINVAL_)));
         assert_ne!(unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
         assert_ne!(unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_NONBLOCK, 0);
