@@ -310,9 +310,13 @@ static VERSIONS: OnceLock<String> = OnceLock::new();
 /// ready-content-wait, set at the start.
 static READY_WAIT: AtomicU32 = AtomicU32::new(READY_CONTENT_WAIT);
 
+pub(crate) fn session_dir() -> Option<&'static str> {
+    SESSION_DIR.get().map(String::as_str).filter(|dir| !dir.is_empty())
+}
+
 /// Writes `<session>/<name>` (0600, replaced whole); nothing without a session folder.
 fn session_file(name: &str, content: &str) {
-    let Some(dir) = SESSION_DIR.get().filter(|d| !d.is_empty()) else { return };
+    let Some(dir) = session_dir() else { return };
     let path = format!("{dir}/{name}");
     if path.len() >= 600 {
         return;
@@ -650,6 +654,13 @@ fn ro_bind(paths: &[String]) -> i32 {
 /// The program (main.c's main): the exit code.
 pub fn main() -> i32 {
     let argv: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    if matches!(argv.get(1).map(String::as_str), Some("--fe-touch-sample" | "--fe-touch-state")) {
+        if argv.len() != 2 {
+            return 2;
+        }
+        crate::ikernel_host::touch::fe::android(argv[1] == "--fe-touch-sample");
+        return 0;
+    }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if argv.get(1).map(String::as_str) == Some("--volume-hold") {
         return crate::volume_hold::main(&argv[2..]);

@@ -107,11 +107,11 @@ impl Report {
     }
 }
 
-pub(super) fn send(st: &mut HidState, idx: usize, pos: (f64, f64), absolute: bool, tap: u32, time: u64) {
+pub(super) fn send(st: &mut HidState, idx: usize, pos: (f64, f64), absolute: bool, tap: u32, time: u64) -> bool {
     let mask = st.buttons.combined(tap | u32::from(st.trackpad.dragging));
     let d = &mut st.hid[idx];
     if d.queue.is_null() || d.notify_port == 0 {
-        return;
+        return false;
     }
     let header = HidEventHeader {
         timestamp: mach_time_of(&mut d.input_time, time),
@@ -119,8 +119,13 @@ pub(super) fn send(st: &mut HidState, idx: usize, pos: (f64, f64), absolute: boo
         ..Default::default()
     };
     let report = Report::build(header, pos, absolute, st.buttons.previous, mask);
-    st.buttons.previous = mask;
-    hid_enqueue(d, report.bytes());
+    // A full queue must not consume the button transition. The next motion
+    // with the same held mask can then carry the missing child event.
+    let queued = hid_enqueue(d, report.bytes());
+    if queued {
+        st.buttons.previous = mask;
+    }
+    queued
 }
 
 #[cfg(test)]

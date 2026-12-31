@@ -5856,9 +5856,9 @@ fn as_bytes<T>(v: &T) -> &[u8] {
 // IOSharedDataQueue::enqueue. Lock held. Nothing before the client has given its port: the
 // reader is only told when the queue goes from empty to not, so an event queued before then
 // would leave every later one unread.
-fn hid_enqueue(d: &HidService, data: &[u8]) {
+fn hid_enqueue(d: &HidService, data: &[u8]) -> bool {
     if d.queue.is_null() || d.notify_port == 0 {
-        return;
+        return false;
     }
     let size = data.len() as u32;
     let entry = size + 4;
@@ -5869,7 +5869,7 @@ fn hid_enqueue(d: &HidService, data: &[u8]) {
     let head = head_slot.load(Ordering::Acquire);
     let tail = tail_slot.load(Ordering::Acquire);
     if head > kHidQueueSize || tail > kHidQueueSize {
-        return;
+        return false;
     }
     let new_tail;
     if tail >= head {
@@ -5892,7 +5892,7 @@ fn hid_enqueue(d: &HidService, data: &[u8]) {
             }
             new_tail = entry;
         } else {
-            return; // full: the event is lost
+            return false; // full: the event is lost
         }
     } else if head - tail > entry {
         // SAFETY: tail + entry < head <= kHidQueueSize.
@@ -5902,7 +5902,7 @@ fn hid_enqueue(d: &HidService, data: &[u8]) {
         }
         new_tail = tail + entry;
     } else {
-        return;
+        return false;
     }
     // Full Store-Load barrier (SeqCst -> dmb ish on ARM64) between publishing `tail` and reading `head` so
     // backboardd's consumer thread (which stores `head` then loads `tail` before sleeping on `notify_port`)
@@ -5913,6 +5913,7 @@ fn hid_enqueue(d: &HidService, data: &[u8]) {
         let msg: [u32; 6] = [20 /* MAKE_SEND */, 24, d.notify_port, 0, 0, 0];
         ipc::kernel_send(d.notify_port, 20, as_bytes(&msg), 0);
     }
+    true
 }
 
 #[repr(C)]
@@ -6954,9 +6955,22 @@ fn input_from_host(in_: &hostlink::Input) {
         }
     }
     if in_.kind == hostlink::input::kPointer {
-        if let Some(idx) = hid_service_for_idx(&st, kUsagePageGenericDesktop, kUsagePointer) {
+        let queued = hid_service_for_idx(&st, kUsagePageGenericDesktop, kUsagePointer).map(|idx| {
             st.buttons.set(in_.source, in_.a);
-            pointer::send(&mut st, idx, (in_.x.into(), in_.y.into()), in_.b == 1, 0, in_.time_ns);
+            pointer::send(&mut st, idx, (in_.x.into(), in_.y.into()), in_.b == 1, 0, in_.time_ns)
+        });
+        // Absolute finger and pen share IDPT. Correlate with the host's scan
+        // timestamp before attributing a queue result to either reader.
+        if in_.b == 1 && in_.a & 1 != 0 && kPanelWidth() == 2304 && kPanelHeight() == 1440 && kPanelPpi() == 249 {
+            static SEEN: AtomicU32 = AtomicU32::new(0);
+            let (bit, state) = match queued {
+                None => (1, c"missing"),
+                Some(false) => (2, c"rejected"),
+                Some(true) => (4, c"ready"),
+            };
+            if SEEN.load(Ordering::Relaxed) & bit == 0 && SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                ilog!(kLaunch, "ikernel: FE touch HID %s us %llu", state.as_ptr(), (in_.time_ns / 1000) as c_ulonglong);
+            }
         }
         return;
     }
@@ -12961,6 +12975,20 @@ mod tests {
         }
 
         // 4. IDPT absolute pointer routes cleanly to Apple Internal Trackpad.
+        // A full queue at the press must preserve the button edge on retry.
+        tp_q[1] = tp_q[2] + 4;
+        input_from_host(&hostlink::Input {
+            kind: hostlink::input::kPointer,
+            source: 8,
+            a: 1,
+            b: 1,
+            x: 0.25,
+            y: 0.75,
+            time_ns: 6999,
+            ..Default::default()
+        });
+        assert_eq!(tp_q[2] as usize, cursor_off);
+        tp_q[1] = 0;
         input_from_host(&hostlink::Input {
             kind: hostlink::input::kPointer,
             source: 8,
@@ -12972,6 +13000,7 @@ mod tests {
             ..Default::default()
         });
         let (_, pev) = read_entry(&tp_q, cursor_off);
+        assert_eq!(pev.len(), size_of::<HidEventHeader>() + size_of::<HidPointerEventData>() + 60);
         let ptr_data =
             unsafe { pev.as_ptr().add(size_of::<HidEventHeader>()).cast::<HidPointerEventData>().read_unaligned() };
         assert_eq!(({ ptr_data.type_ }, { ptr_data.x }, { ptr_data.y }, { ptr_data.button_mask }), (17, 0.25, 0.75, 1));

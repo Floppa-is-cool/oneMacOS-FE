@@ -26,6 +26,8 @@ use super::pen_link::{
 };
 use super::wire::{self, Phase};
 
+pub(crate) mod fe;
+
 pub const SLOTS: usize = 16;
 
 /// How touchscreen contacts are encoded onto `ikernel`'s panel link.
@@ -347,6 +349,7 @@ pub struct Touch {
     protocol: MtProtocol,
     slots: [Slot; SLOTS],
     pointer_slot: Option<usize>,
+    scroll: Option<fe::Scroll>,
     /// Fresh activity without a tracking edge, possible when opening the device mid-contact.
     untracked_motion: bool,
     cur: usize,
@@ -378,6 +381,7 @@ impl Touch {
             protocol: MtProtocol::B,
             slots: [Slot::default(); SLOTS],
             pointer_slot: None,
+            scroll: None,
             untracked_motion: false,
             cur: 0,
             dropping: false,
@@ -562,8 +566,17 @@ impl Touch {
         if self.follow_live && live != u32::MAX && matches!(self.mode, TouchWireMode::Touch { .. }) {
             self.mode = TouchWireMode::Touch { rotate_deg: live };
         }
+        self.records.clear();
+        if let TouchWireMode::TouchMouse { rotate_deg } = self.mode {
+            if let Some(mut scroll) = self.scroll.take() {
+                let handled = scroll.frame(self, rotate_deg, ns);
+                self.scroll = Some(scroll);
+                if handled {
+                    return &self.records;
+                }
+            }
+        }
         let out = &mut self.records;
-        out.clear();
         // A single mouse button belongs to one contact, even if Android's first
         // tracking ID arrives on a nonzero slot. Never transfer an active drag.
         let mouse = matches!(self.mode, TouchWireMode::TouchMouse { .. });
@@ -998,7 +1011,15 @@ struct ScannedDevice {
     protocol: MtProtocol,
 }
 
-fn open_devices(policy: WakePolicy, rim: Option<Rim>, native_only: bool) -> Vec<Device> {
+fn is_mt_surface(fe: bool, name: &str, abs: &[u8]) -> bool {
+    // A virtual MT surface selected while sec_touchscreen is absent would
+    // prevent the FE hotplug reader from accepting the native node later.
+    (!fe || name == "sec_touchscreen")
+        && evdev::bit(abs, ABS_MT_POSITION_X as usize)
+        && evdev::bit(abs, ABS_MT_POSITION_Y as usize)
+}
+
+fn open_devices(policy: WakePolicy, rim: Option<Rim>, fe: bool) -> Vec<Device> {
     let mut scanned: Vec<ScannedDevice> = Vec::new();
     let mut mt_candidates: Vec<MtCandidate> = Vec::new();
     for i in 0..MAX_EVENT_DEVS {
@@ -1009,10 +1030,7 @@ fn open_devices(policy: WakePolicy, rim: Option<Rim>, native_only: bool) -> Vec<
         evdev::bits(raw, EV_KEY, &mut key);
         let direct = evdev::props(raw, &mut props) && evdev::bit(&props, INPUT_PROP_DIRECT as usize);
         let name = evdev::name(raw, 63).unwrap_or_default();
-        if native_only && name != "sec_touchscreen" {
-            continue;
-        }
-        let mt = evdev::bit(&abs, ABS_MT_POSITION_X as usize) && evdev::bit(&abs, ABS_MT_POSITION_Y as usize);
+        let mt = is_mt_surface(fe, &name, &abs);
         let stylus = is_stylus_device(&key);
         let keys = is_side_key_device(&key);
         if !mt && !keys {
@@ -1097,6 +1115,9 @@ fn open_devices(policy: WakePolicy, rim: Option<Rim>, native_only: bool) -> Vec<
             );
             let mut t = Touch::with_mode(ax, ay, rim, wire_mode).with_protocol(dev.protocol).following_live();
             if dev.protocol == MtProtocol::B && matches!(wire_mode, TouchWireMode::TouchMouse { .. }) {
+                if fe {
+                    t.scroll = Some(fe::Scroll::default());
+                }
                 // Linux omits a slot selection and coordinates that have not changed since Android.
                 if let Some(current) = resync(raw) {
                     t.cur = current.selected;
@@ -1140,7 +1161,10 @@ impl InputDevices {
     pub(super) fn open(policy: WakePolicy, rim: Option<Rim>, fe: bool) -> Self {
         // Arm before discovery so node changes during Android teardown are queued.
         let watch = if fe { input_watch(c"/dev/input") } else { None };
-        let devices = open_devices(policy, rim, false);
+        let devices = open_devices(policy, rim, fe);
+        if fe {
+            fe::snapshot("open", &devices);
+        }
         Self { devices, watch, fe }
     }
 
@@ -1149,18 +1173,17 @@ impl InputDevices {
         if !self.fe || (current.is_some() && !refresh) {
             return false;
         }
-        // Only a deliberate Side wake with no contact can refresh a live FE
-        // device. Drop the silent handle first: overlapping evdev opens keep
+        // Drop the silent handle first: overlapping evdev opens keep
         // the driver's user count above zero and cannot retrigger first-open.
         if let Some(i) = current {
             self.devices.remove(i);
-            logi!("ikernel: input: released silent touchscreen on wake");
         }
         // Rebuild pollfds even when the device vanished. The directory
         // watch and Side reader remain available for the next reconnect.
         let Some(device) = open() else { return current.is_some() };
         logi!("ikernel: input: touchscreen reconnected on {}", device.path);
         self.devices.push(device);
+        fe::snapshot("resume", &self.devices);
         true
     }
 }
@@ -1457,11 +1480,20 @@ fn read_main(
     boost_input_thread();
     let mut wake = WakeGesture::new(input.devices.iter().any(|d| d.native_wake));
     let mut taps = AodTaps::Idle;
-    // Once per session: the first touch frame iOS was sent (a report without it: no contact reached xnuhost).
+    // A successful panel write alone cannot prove guest HID delivery.
     let mut first_contact = true;
     let mut first_touch = true;
     let direct_mouse = matches!(active_wire_mode(), TouchWireMode::TouchMouse { .. });
     let mut key = DisplayKey::default();
+    let mut evidence = input.fe.then(fe::Evidence::default);
+    // The FE relay holds an overlapping descriptor at early open. Only
+    // consider refreshing that original reader once the guest is ready.
+    let mut original = input.fe && input.devices.iter().any(|d| d.touch.is_some());
+    let mut ready_watch = if input.fe && direct_mouse {
+        input.watch.as_ref().and_then(|fd| fe::watch_ready(fd, crate::session::session_dir()?))
+    } else {
+        None
+    };
     let mut events = [InputEvent::default(); 64];
     let mut fds = Vec::with_capacity(input.devices.len() + 2);
     rebuild_pollfds(&input, stop, &mut fds);
@@ -1469,8 +1501,10 @@ fn read_main(
         for p in &mut fds {
             p.revents = 0;
         }
-        // SAFETY: valid pollfds; blocks until one is ready.
-        let r = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        // A ready transition before watch registration gets one immediate drain.
+        let timeout = if ready_watch.is_some() && crate::session::is_guest_ready() { 0 } else { -1 };
+        // SAFETY: valid pollfds.
+        let r = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if r < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
@@ -1479,6 +1513,10 @@ fn read_main(
             return;
         }
         if fds.last().is_some_and(|p| p.revents != 0) {
+            if let Some(counts) = &evidence {
+                logi!("ikernel: FE touch summary {}", counts);
+                fe::snapshot("summary", &input.devices);
+            }
             return;
         }
         let devices = &mut input.devices;
@@ -1496,6 +1534,11 @@ fn read_main(
             let raw = d.fd.as_raw_fd();
             while let Some(n) = evdev::read(raw, &mut events) {
                 for e in &events[..n] {
+                    if d.touch.is_some() {
+                        if let Some(counts) = &mut evidence {
+                            counts.observe(e);
+                        }
+                    }
                     if direct_mouse && e.kind == EV_KEY {
                         if e.code == BTN_TOUCH {
                             if let Some(t) = d.touch.as_mut() {
@@ -1529,9 +1572,13 @@ fn read_main(
                         }
                         let mode = power(&panel);
                         let eligible = policy.raw_taps(d.native_wake, mode);
+                        let mut query = None;
                         let mut snapshot = || {
+                            query = Some(false);
                             let state = resync(raw)?;
-                            if first_contact && state.slots.iter().any(|&(id, _, _)| id >= 0) {
+                            let live = state.slots.iter().any(|&(id, _, _)| id >= 0);
+                            query = Some(live);
+                            if first_contact && live {
                                 first_contact = false;
                                 logi!("ikernel: input: first contact detected on {} via slot query", d.path);
                             }
@@ -1539,9 +1586,16 @@ fn read_main(
                         };
                         let double = taps.forward(t, e, eligible, &mut snapshot, |frame| {
                             let sent = panel.send(frame);
+                            if let Some(counts) = &mut evidence {
+                                counts.delivery(frame, sent);
+                            }
                             if sent && first_touch {
                                 first_touch = false;
-                                logi!("ikernel: input: first touch frame from {} sent to guest", d.path);
+                                logi!(
+                                    "ikernel: input: first touch frame from {} sent to guest us {}",
+                                    d.path,
+                                    scan_ns(e) / 1000
+                                );
                             }
                             if sent && mode == DisplayPower::On {
                                 if let Some(k) = &boost {
@@ -1550,6 +1604,13 @@ fn read_main(
                             }
                             sent
                         });
+                        if let (Some(counts), Some(live)) = (&mut evidence, query) {
+                            if live {
+                                counts.recovered += 1;
+                            } else {
+                                counts.misses += 1;
+                            }
+                        }
                         if !double {
                             continue;
                         }
@@ -1623,13 +1684,40 @@ fn read_main(
                 }
             }
         }
-        // Some takeovers leave a quiet fd without a hangup. A short Side
-        // wake gives us a fresh open after Android has finished exiting.
-        // Do not interrupt a finger or reset a working session.
-        let refresh = backlight_wake && first_contact && first_touch;
-        if rescan || refresh {
-            changed |=
-                input.reconnect(refresh, || open_devices(policy, None, true).into_iter().find(|d| d.touch.is_some()));
+        let ready = ready_watch.is_some()
+            && fe::take_ready(input.watch.as_ref(), &mut ready_watch, crate::session::is_guest_ready());
+        if ready {
+            fe::snapshot("ready", devices);
+            if let Some(counts) = &evidence {
+                logi!("ikernel: FE touch ready {}", counts);
+            }
+        }
+        // Keep the manual Side wake path. A single automatic refresh needs
+        // stronger evidence, including idle slots and no pending contacts.
+        let current = devices.iter().find(|d| d.touch.is_some());
+        let refresh = first_contact
+            && first_touch
+            && (backlight_wake
+                || (ready
+                    && original
+                    && current.zip(evidence.as_ref()).is_some_and(|(d, counts)| {
+                        let fd = d.fd.as_raw_fd();
+                        counts.silent(fd, resync(fd))
+                    })));
+        if rescan || refresh || ready {
+            if refresh && current.is_some() {
+                logi!(
+                    "ikernel: input: released silent touchscreen on {}",
+                    if backlight_wake { "wake" } else { "guest ready" }
+                );
+                if let Some(counts) = &evidence {
+                    logi!("ikernel: FE touch resume {}", counts);
+                }
+            }
+            if input.reconnect(refresh, || open_devices(policy, None, true).into_iter().find(|d| d.touch.is_some())) {
+                original = false;
+                changed = true;
+            }
         }
         if changed {
             rebuild_pollfds(&input, stop, &mut fds);
@@ -2301,6 +2389,63 @@ pub(crate) mod tests {
             wire::ClientMsg::Pointer { buttons: 0, absolute: true, x: 0.5, y: 0.25 }
         );
         assert!(t.disconnect(11).is_empty());
+    }
+
+    #[test]
+    fn x520_waits_for_native_mt_even_with_a_virtual_surface() {
+        let both = [0xffu8; 8];
+        assert!(is_mt_surface(false, "virtual", &both));
+        assert!(!is_mt_surface(true, "virtual", &both));
+        assert!(!is_mt_surface(true, "sec_e-pen", &both));
+        assert!(!is_mt_surface(true, "sec_touchscreen", &[0; 8]));
+        assert!(is_mt_surface(true, "sec_touchscreen", &both));
+    }
+
+    #[test]
+    fn x520_two_fingers_release_drag_scroll_in_panel_space_and_wait_for_both_lifts() {
+        let axis = Axis { min: 0, max: 1000 };
+        let report = ev(EV_SYN, SYN_REPORT, 0);
+        let mut none = || None;
+        let mut t = Touch::with_mode(axis, axis, None, TouchWireMode::TouchMouse { rotate_deg: 90 });
+        t.scroll = Some(fe::Scroll::default());
+        let contact = |t: &mut Touch, slot, id, x, y| {
+            for (code, value) in
+                [(ABS_MT_SLOT, slot), (ABS_MT_TRACKING_ID, id), (ABS_MT_POSITION_X, x), (ABS_MT_POSITION_Y, y)]
+            {
+                t.event(&ev(EV_ABS, code, value), &mut || None);
+            }
+        };
+        contact(&mut t, 3, 5, 250, 500);
+        assert_eq!(
+            records(t.event(&report, &mut none))[1],
+            wire::ClientMsg::Pointer { buttons: 1, absolute: true, x: 0.5, y: 0.25 }
+        );
+        contact(&mut t, 1, 6, 750, 500);
+        assert_eq!(
+            records(t.event(&report, &mut none))[1],
+            wire::ClientMsg::Pointer { buttons: 0, absolute: true, x: 0.5, y: 0.25 }
+        );
+        assert!(t.event(&report, &mut none).is_empty());
+        for (code, value) in [(ABS_MT_POSITION_X, 875), (ABS_MT_SLOT, 3), (ABS_MT_POSITION_X, 375)] {
+            t.event(&ev(EV_ABS, code, value), &mut none);
+        }
+        let wheel = t.event(&report, &mut none);
+        assert!(matches!(records(wheel)[1], wire::ClientMsg::Wheel(v) if (v - 21.6).abs() < 0.001));
+        let mut counts = fe::Evidence::default();
+        counts.delivery(wheel, true);
+        counts.delivery(wheel, false);
+        assert!(counts.to_string().ends_with("sent=1 rejected=1 wheel=1"));
+        // A replaced contact resets the centroid and cannot cause a jump.
+        contact(&mut t, 3, 9, 875, 0);
+        assert!(t.event(&report, &mut none).is_empty());
+        t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, -1), &mut none);
+        assert!(t.event(&report, &mut none).is_empty());
+        t.event(&ev(EV_ABS, ABS_MT_SLOT, 1), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_X, 125), &mut none);
+        assert!(t.event(&report, &mut none).is_empty());
+        assert!(t.disconnect(99).is_empty());
+        contact(&mut t, 2, 1, 500, 500);
+        assert!(matches!(records(t.event(&report, &mut none))[1], wire::ClientMsg::Pointer { buttons: 1, .. }));
     }
 
     #[test]

@@ -1,5 +1,7 @@
 # The booter: xnuhost and the loader
 
+On the [FE14 tablet trial](../fe/FE14-touch.md), two standalone commands read the Samsung touchscreen. The launcher calls `--fe-touch-sample` before the relay starts and `--fe-touch-state` at report time. Both exit before session startup. A watch on the session directory wakes the input thread for one guarded check of an idle reader when the existing ready flag changes. The watchdog and the ready rule stay unchanged.
+
 On the [SM-X520 trial](../fe/FE11.md), xnuhost opens the passive input descriptors and connects to the root handoff socket under the stage mounted at `/data` before HAL initialization. It consumes the request and closes the socket after starting the input thread, including for offline sessions. If the launcher relay is unavailable, the input reader still starts.
 
 See [frame handoff](idroid-frame-handoff.md) for how xnuhost wakes the DRM copy worker only on new mailbox work, keeps separate damage regions, and publishes grouped fence completions.
