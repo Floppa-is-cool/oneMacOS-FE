@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Run in the source root with trusted FE 12 and FE 13 APKs and the generated FE 13 Pins.java.
+# Run in the source root with trusted FE 13 and FE 14 APKs and the generated FE 14 Pins.java.
 set -eu
 prior=$(realpath "$1")
 next=$(realpath "$2")
@@ -10,12 +10,15 @@ java -m jdk.compiler/com.sun.tools.javac.Main -proc:none -d "$tmp" fe/android/St
 cd "$tmp"
 java dev.onemacos.fe.TrialUpgrade "$prior" "$next"
 sh -n rollback.sh
+sh -n restore.sh
 unzip -q "$prior" 'assets/fe/*'
 cd assets/fe
 mkdir -p bin config
 cp oneios_root.sh bin/
 cp runtime/scripts/oneios_switch.sh .
 cp runtime/lib/x520.conf config/xnuhost.conf
+mkdir -p ikernel-macos-root
+echo keep > ikernel-macos-root/guest-data
 sha256sum runtime.sha256 | cut -d' ' -f1 > .fe-owner
 touch .fe-installed
 # Isolate the fixture from any unrelated oneios-tool running on the build host.
@@ -30,4 +33,12 @@ sh ../../update.sh >/dev/null
 test -f .fe-previous
 test ! -f .fe-installed
 cmp .fe-owner ../../new-list
-echo 'FE 12 migration verified. Modified config refused. Rollback script checked.'
+test "$(cat ikernel-macos-root/guest-data)" = keep
+cd ../..
+unzip -oq "$next" 'assets/fe/*' 'assets/fe7/runtime.sha256'
+cd assets/fe
+touch .fe-installed
+sh ../../restore.sh >/dev/null
+test "$(cat ikernel-macos-root/guest-data)" = keep
+test "$(cat .fe-owner)" = "$(sha256sum ../fe7/runtime.sha256 | cut -d' ' -f1)"
+echo 'FE 13 migration and FE 14 to FE 7 marker rollback verified. Modified config refused. Guest sentinel preserved.'

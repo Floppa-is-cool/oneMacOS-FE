@@ -95,7 +95,7 @@ public final class Preflight extends Activity {
     }
     private void append(String line) {
         history.append(line).append('\n');
-        if (history.length() > 64000) {
+        if (history.length() > 96000) {
             history.delete(0, 16000);
             if (lastReport >= 0)
                 lastReport = Math.max(0, lastReport - 16000);
@@ -120,7 +120,8 @@ public final class Preflight extends Activity {
     }
 
     private String report() {
-        return device + "\n" + space + "\n" + status + "\n" + history;
+        return device + "\nFE14 · Android " + Build.VERSION.RELEASE + " · " + Build.DISPLAY
+            + " · security patch " + Build.VERSION.SECURITY_PATCH + "\n" + space + "\n" + status + "\n" + history;
     }
 
     private void handle(String action) {
@@ -276,7 +277,8 @@ public final class Preflight extends Activity {
         keep.setChecked(true);
         form.addView(keep);
         AlertDialog d = new AlertDialog.Builder(this).setTitle("Wi-Fi for this session")
-            .setMessage("Enter a personal network for one join attempt. FE does not save the password. With the box checked, use Wi-Fi Off to disconnect in macOS.")
+            .setMessage("FE does not save the password. Keep this connection allows limited reconnect attempts. "
+                + "Use Wi-Fi Off to disconnect. After starting, slide a finger on the screen when prompted.")
             .setView(form).setNegativeButton("Cancel", null)
             .setNeutralButton("Start offline", (dlg, i) -> start(Step.BOOT))
             .setPositiveButton("Join and start", null).create();
@@ -336,6 +338,8 @@ public final class Preflight extends Activity {
             try (Stage s = new Stage(getApplicationInfo().sourceDir, action == Step.RESTORE, line -> runOnUiThread(() -> {
                 append(line);
                 if (action != Step.LOGS && !isDestroyed()) {
+                    if (line.equals(Stage.TOUCH_PROMPT))
+                        android.widget.Toast.makeText(this, line, android.widget.Toast.LENGTH_LONG).show();
                     status = line.replace("@@STEP ", "").replace("@@OK receive runtime ", "Installing ");
                     if (!ui.hasCallbacks(publish)) ui.postDelayed(publish, 100);
                 }

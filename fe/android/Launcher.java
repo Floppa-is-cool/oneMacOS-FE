@@ -78,7 +78,7 @@ final class Launcher extends WebView {
                             handle.accept(data);
                     }
                 });
-                postWebMessage(new WebMessage("FE13", new WebMessagePort[]{pair[1]}), Uri.parse(ORIGIN));
+                postWebMessage(new WebMessage("FE14", new WebMessagePort[]{pair[1]}), Uri.parse(ORIGIN));
             }
         });
         loadUrl(INDEX);

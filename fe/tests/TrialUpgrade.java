@@ -6,14 +6,80 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.HexFormat;
+import java.util.Map;
+import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /** Generate the launcher's actual migration scripts for an isolated host fixture. */
 public final class TrialUpgrade {
+    private static String hash(InputStream stream) throws Exception {
+        try (stream) {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            stream.transferTo(new java.security.DigestOutputStream(java.io.OutputStream.nullOutputStream(), md));
+            return HexFormat.of().formatHex(md.digest());
+        }
+    }
+
+    // Exercise the same FE7 overlay and paths used by the installer, including
+    // assets that the old and new runtimes intentionally share.
+    @SuppressWarnings("unchecked")
+    private static void verifyAssets(Stage stage) throws Exception {
+        var entry = Stage.class.getDeclaredMethod("entry", String.class);
+        entry.setAccessible(true);
+        var zipField = Stage.class.getDeclaredField("zip");
+        zipField.setAccessible(true);
+        ZipFile zip = (ZipFile)zipField.get(stage);
+        var pin = Stage.class.getDeclaredField("list");
+        pin.setAccessible(true);
+        var list = (ZipEntry)entry.invoke(stage, "runtime.sha256");
+        if (!hash(zip.getInputStream(list)).equals(pin.get(stage)))
+            throw new AssertionError(list.getName());
+        for (String section : new String[]{"files", "setup"}) {
+            var field = Stage.class.getDeclaredField(section);
+            field.setAccessible(true);
+            var files = (Map<String, String>)field.get(stage);
+            boolean runtime = section.equals("files");
+            if (files.size() != (runtime ? 49 : 4)) throw new AssertionError(section);
+            if (runtime && !Pins.SWITCH.equals(files.get("scripts/oneios_switch.sh")))
+                throw new AssertionError("Mismatched switch");
+            for (var item : files.entrySet()) {
+                var e = (ZipEntry)entry.invoke(stage, (runtime ? "runtime/" : "") + item.getKey());
+                if (!hash(zip.getInputStream(e)).equals(item.getValue()))
+                    throw new AssertionError(e.getName());
+            }
+        }
+        System.out.println("Verified " + list.getName() + ", 49 runtime and 4 setup assets");
+    }
+
+    private static void reportFixture() throws Exception {
+        String early = "ikernel: FE Wi-Fi: guest start with lease";
+        String late = "ikernel: FE Wi-Fi: link ipv4=1 gateway=1 default=1 nameservers=2 elapsed_s=183";
+        String repeated = "ikernel: FE Wi-Fi: carrier recheck";
+        var lines = java.util.List.of("ikernel: wifi control: link down (reason 4)",
+            "ikernel: FE Wi-Fi: reconnect attempt 1", "ikernel: bt: stage serial open",
+            "ikernel: bt: stage LE advertisement", "ikernel: bt: stage Classic SSP complete",
+            "ikernel: input: released silent touchscreen on guest ready",
+            "FE touch ready node=5 tsp=1,0 pm=active live=0",
+            "FE touch summary syn=1 button=1 down=1 pos=3 drops=0 recovered=0 misses=0 sent=1 rejected=0 wheel=0",
+            "FE touch HID ready us 17",
+            "thermal: nominal: case 30.0 C, SoC 45.0 C (zone1), battery 33.0 C");
+        Files.writeString(Path.of("fixture"), early + "\n" + (repeated + "\n").repeat(90)
+            + String.join(" SECRET\n", lines) + " SECRET\n\0" + late + " SECRET\n"
+            + "ikernel: FE Wi-Fi: password SECRET\nikernel: bt: stage address SECRET\n");
+        var p = new ProcessBuilder("sh", "-ec", "f=fixture\n" + Stage.events()).inheritIO()
+            .redirectOutput(ProcessBuilder.Redirect.PIPE).start();
+        String output = new String(p.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        if (p.waitFor() != 0 || !output.contains(early) || !output.contains(late)
+            || output.lines().filter(repeated::equals).count() != 60 || output.contains("SECRET")
+            || !output.lines().toList().containsAll(lines)) throw new AssertionError(output);
+        System.out.println("Filtered first and late events, omitted unexpected fields");
+    }
+
     public static void main(String[] args) throws Exception {
+        reportFixture();
         var upgrade = Stage.class.getDeclaredMethod("upgrade", String.class);
         upgrade.setAccessible(true);
-        var pin = Stage.class.getDeclaredField("FE12_LIST");
+        var pin = Stage.class.getDeclaredField("FE13_LIST");
         pin.setAccessible(true);
         String previous;
         try (ZipFile zip = new ZipFile(args[0]);
@@ -21,13 +87,15 @@ public final class TrialUpgrade {
             previous = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(list.readAllBytes()));
         }
         if (!previous.equals(pin.get(null)) || previous.equals(Pins.LIST))
-            throw new AssertionError("Expected distinct FE 12 and FE 13 manifests");
+            throw new AssertionError("Expected distinct FE 13 and FE 14 manifests");
         for (boolean old : new boolean[]{false, true}) {
             try (Stage s = new Stage(args[1], old, ignored -> {})) {
+                verifyAssets(s);
                 String script = (String)upgrade.invoke(s, previous);
                 if (script.contains("--disable-bluetooth") != old)
                     throw new AssertionError("Only rollback should remove the generated job");
                 Files.writeString(Path.of(old ? "rollback.sh" : "update.sh"), "set -eu\n" + script);
+                if (old) Files.writeString(Path.of("restore.sh"), "set -eu\n" + upgrade.invoke(s, Pins.LIST));
             }
         }
         Files.writeString(Path.of("new-list"), Pins.LIST + "\n");

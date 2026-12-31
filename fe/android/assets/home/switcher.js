@@ -140,7 +140,7 @@ for (const id of ["motion", "solid"]) {
 }
 
 window.addEventListener("message", event => {
-  if (port || event.data !== "FE13" || event.ports.length !== 1) return;
+  if (port || event.data !== "FE14" || event.ports.length !== 1) return;
   port = event.ports[0];
   port.onmessage = ({data}) => {
     const update = JSON.parse(data);

@@ -25,6 +25,30 @@ final class Stage implements AutoCloseable {
     private static final String FE10_LIST = "af7773cd1f2a230da716ddab287c6e7533366c6b7b9b2e01b259cbce8f241460";
     private static final String FE11_LIST = "57693c0e5d297d9663036746ee2c5c20cf8113a9cc7d7404c0c6905bd6dcd49f";
     private static final String FE12_LIST = "b0e8ee0abdd1a71213dc962336d50af15a329b5d602b595560367035bf771eb7";
+    private static final String FE13_LIST = "df74a0068c66c008776b70b6b0291cc455341d65534249be7bfa059977162f8d";
+    static final String TOUCH_PROMPT = "Slide a bare finger on the screen now for 4 seconds";
+    static final String TOUCH = "FE touch ((before|android|open|ready|resume|summary|after) "
+        + "(node=-?[0-9]+ tsp=[0-9,?-]+ pm=(active|suspended|suspending|resuming|unsupported|unknown) live=-?[0-9]+"
+        + "|syn=[0-9]+ button=[0-9]+ down=[0-9]+ pos=[0-9]+ drops=[0-9]+ recovered=[0-9]+ misses=[0-9]+ sent=[0-9]+ rejected=[0-9]+ wheel=[0-9]+)"
+        + "|HID (ready|missing|rejected)( us [0-9]+)?)";
+    static final String BT = "ikernel: (enter_image pid [0-9]+ /usr/sbin/bluetoothd"
+        + "|pid [0-9]+ [(]/usr/sbin/bluetoothd[)] exits, status (0x[0-9a-f]+|[0-9]+)"
+        + "|bt: (listening|cannot listen|off|com[.]apple[.]uart[.](sk[.])?bluetooth connected"
+        + "|controller left On state|HCI Reset not confirmed|guest client connected(; controller ready)?|HCI open failed|initial HCI Reset failed"
+        + "|controller did not become ready|failed to construct HCI controller|guest client disconnected( [(]sent [0-9]+, guest-cmds [0-9]+)?"
+        + "|bluetoothd opened com[.]apple[.]uart[.]sk[.]bluetooth channel"
+        + "|stage (peer accepted|HAL initialized|open cancelled|serial open|UART lookup|Skywalk lookup|command sent"
+        + "|guest reset complete|version read|LE scan requested|LE advertisement|LE connected|Classic inquiry requested"
+        + "|Classic inquiry result|Classic connected|Classic SSP complete|encrypted|disconnected|command threshold|transport error [0-9]+)))";
+    private static final String WIFI = "ikernel: (FE Wi-Fi: ((connect|probe) failed errno [0-9]+|peer rejected|handoff failed|invalid request|no join requested|join queued|guest start (with|without) lease|session retained on guest leave|join unavailable|control unavailable"
+        + "|carrier recheck|reconnect (attempt [0-9]+|unavailable|limit)"
+        + "|link ipv4=[01] gateway=[01] default=[01] nameservers=[0-9]+ elapsed_s=[0-9]+)"
+        + "|wifi: guest leave req=(22|29) bytes=[0-9]+|wifi control: power [01]|net uplink: refusing malformed table208 command"
+        + "|net uplink: (published )?primary=(none|wifi|cellular|wlan[0-9]+|rmnet_data[0-9]+)( nameservers=[0-9]+)?"
+        + "|wifi control: (join done: associated|DHCP acquisition failed|DHCP lease( refused| [0-9]+s(, renew [0-9]+s, rebind [0-9]+s)?)|leave|supplicant died|link down( [(](reason [0-9]+|no carrier)[)])?|join failed(: status [0-9]+ code [0-9]+)?|join could not start(: errno [0-9]+)?|join: no result in [0-9]+ s))";
+    private static final String INPUT = TOUCH + "|ikernel: (input: first (touch frame from /dev/input/event[0-9]+ sent to guest( us [0-9]+)?|contact detected on /dev/input/event[0-9]+( via slot query)?)"
+        + "|input: touchscreen reconnected on /dev/input/event[0-9]+|input: released silent touchscreen on (wake|guest ready)"
+        + "|input /dev/input/event[0-9]+ is gone|pen: first pointer frame sent to guest)";
     private static final String ROOT =
         "set -eu\numask 077\n[ \"$(id -u)\" = 0 ] || { echo 'Temporary root required'; exit 2; }\n"
         + "[ \"$(getprop ro.product.model):$(getprop ro.product.device)\" = SM-X520:gts10fewifi ] || exit 2\n"
@@ -54,7 +78,7 @@ final class Stage implements AutoCloseable {
     Stage(String apk, boolean rollback, Consumer<String> report) throws IOException {
         this.rollback = rollback;
         list = rollback ? FE7_LIST : Pins.LIST;
-        version = rollback ? "0.1.125-fe7" : "0.1.125-fe13";
+        version = rollback ? "0.1.125-fe7" : "0.1.125-fe14";
         owner = "[ ! -L .fe-owner ] && [ \"$(cat .fe-owner)\" = " + list
             + " ] || { echo 'Existing OneiOS stage left untouched'; exit 2; }\n";
         this.report = report;
@@ -150,7 +174,7 @@ final class Stage implements AutoCloseable {
     // The existing installer replaces runtime/ only. Never remove the guest or scratch directory.
     private String upgrade(String priorList) {
         if (priorList.equals(list)) return "";
-        String undoBluetooth = rollback && (priorList.equals(Pins.LIST) || priorList.equals(FE11_LIST) || priorList.equals(FE12_LIST))
+        String undoBluetooth = rollback && (priorList.equals(Pins.LIST) || priorList.equals(FE11_LIST) || priorList.equals(FE12_LIST) || priorList.equals(FE13_LIST))
             ? "[ ! -L runtime/bin ] && [ ! -L runtime/bin/oneios-tool ] && [ ! -L ikernel-macos-root ] || exit 2\n"
                 + "if [ -f ikernel-macos-root/sbin/launchd ]; then\n"
                 + " ./runtime/bin/oneios-tool fwprep fe-mac-jobs ikernel-macos-root --disable-bluetooth\nfi\n"
@@ -172,10 +196,10 @@ final class Stage implements AutoCloseable {
         String fresh = "if [ ! -e \"$s\" ] && [ ! -L \"$s\" ]; then\n"
                 + " if pidof xnuhost ikernel >/dev/null; then exit 2; fi\n"
                 + " mkdir -m 700 \"$s\"\n" + ENTER + " echo " + list + " > .fe-owner\nfi\n";
-        String migrate = rollback ? upgrade(Pins.LIST) + upgrade(FE8_LIST) + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST) + upgrade(FE12_LIST)
+        String migrate = rollback ? upgrade(Pins.LIST) + upgrade(FE8_LIST) + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST) + upgrade(FE12_LIST) + upgrade(FE13_LIST)
                 : upgrade(FE2_LIST) + upgrade(FE3_LIST) + upgrade(FE4_LIST) + upgrade(FE5_LIST)
                 + upgrade(FE6_PREVIEW_LIST) + upgrade(FE6_LIST) + upgrade(FE7_LIST) + upgrade(FE8_LIST)
-                + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST) + upgrade(FE12_LIST);
+                + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST) + upgrade(FE12_LIST) + upgrade(FE13_LIST);
         String status = run(ROOT + (rollback ? "" : fresh) + ENTER + IDLE + migrate + owner
                 + "if [ -e .fe-installed ]; then echo '@@INSTALLED'; fi\necho '@@STAGE'",
             "@@STAGE");
@@ -229,8 +253,25 @@ final class Stage implements AutoCloseable {
             throw new IOException("Incomplete hardware or macOS evidence");
     }
     void switchAfterConfirmation(long versionCode, byte[] request) throws Exception {
+        try {
+            sampleAndSwitch(versionCode, request);
+        } finally {
+            java.util.Arrays.fill(request, (byte)0);
+        }
+    }
+    private String checkedInput() {
+        return verify("runtime/bin/xnuhost", Objects.requireNonNull(files.get("bin/xnuhost")));
+    }
+    private void sampleAndSwitch(long versionCode, byte[] request) throws Exception {
         String checked = paired + IDLE + "[ ! -L runtime ] && [ ! -L runtime/bin ] || exit 2\n"
             + verify("runtime/bin/oneios-tool", Objects.requireNonNull(files.get("bin/oneios-tool")));
+        // Finish the read-only sample while One UI still owns the screen, before
+        // starting the one-time handoff timer. Only aggregated counts are stored.
+        run(checked + checkedInput()
+            + "[ ! -L .fe14-touch ] && [ ! -d .fe14-touch ] || exit 2\n"
+            + "tmp=$(mktemp .fe14-touch.XXXXXX)\ntrap 'rm -f \"$tmp\"' EXIT\n"
+            + "echo '" + TOUCH_PROMPT + "'\n./runtime/bin/xnuhost --fe-touch-sample > \"$tmp\"\n"
+            + "mv -f \"$tmp\" .fe14-touch\ntrap - EXIT\necho @@TOUCH", "@@TOUCH");
         // The helper holds the touchscreen open until the native reader starts.
         // Its only credential input is stdin. The socket holds no data on disk.
         String serve = checked + "if [ -S .fe-wifi-once ] && [ ! -L .fe-wifi-once ]; then unlink .fe-wifi-once; fi\n"
@@ -250,7 +291,7 @@ final class Stage implements AutoCloseable {
             do {
                 line = stream.readLine();
                 if (line == null) throw new IOException("Session handoff failed before switching");
-            } while (!line.startsWith("@@JOIN-READY "));
+            } while (!line.equals("@@JOIN-READY touch held") && !line.equals("@@JOIN-READY touch unavailable"));
             if (!relay.waitFor(10, java.util.concurrent.TimeUnit.SECONDS) || relay.exitValue() != 0)
                 throw new IOException("Session helper did not detach. One UI is still active.");
             report.accept(line.endsWith("touch held") ? "Touchscreen held open" : "Touchscreen hold unavailable");
@@ -259,6 +300,18 @@ final class Stage implements AutoCloseable {
             relay.destroy();
             throw ex;
         }
+    }
+    // Keep early negotiation and late losses independently for each device. A
+    // shell read consumes exactly one line at a time from the pipe before tail.
+    static String events() {
+        return " events() { echo \"$1 (first and last 32)\"; LC_ALL=C tr -d '\\000' < \"$f\""
+            + " | LC_ALL=C grep -oE \"$2\" | { n=0; while [ \"$n\" -lt 32 ] && IFS= read -r line; do"
+            + " printf '%s\\n' \"$line\"; n=$((n+1)); done; tail -n 32; }; }\n"
+            + " events 'Wi-Fi and IP configuration' '" + WIFI + "'\n"
+            + " events 'Bluetooth daemon and HCI' '" + BT + "'\n"
+            + " events 'Finger touch and pen' '" + INPUT + "'\n"
+            + " events 'Thermal protection' 'thermal: (BATTERY SAFEGUARD|off [(]no readable thermal sensors[)]"
+            + "|[a-z]+( [(]by [a-zA-Z ]+[)])?: case [-0-9.C ]+, SoC [-0-9.C ]+ [(][a-zA-Z0-9_.-]+[)], battery (-|-?[0-9]+[.][0-9] C))'\n";
     }
     void logs() throws Exception {
         // The latest host log stays in session/ until the next switch. Keep startup and
@@ -273,6 +326,11 @@ final class Stage implements AutoCloseable {
                 + "if [ ! -L ikernel-macos-root ] && [ -f ikernel-macos-root/sbin/launchd ]; then\n"
                 + " ./runtime/bin/oneios-tool fwprep fe-mac-jobs ikernel-macos-root --bluetooth-status 2>/dev/null"
                 + " || echo 'Bluetooth job status unavailable'\nfi\n"
+                + "echo 'Android at report time'\ngetenforce || true\n"
+                + checkedInput()
+                + "./runtime/bin/xnuhost --fe-touch-state | LC_ALL=C grep -oE '" + TOUCH + "' | head -n 1\n"
+                + "if [ -f .fe14-touch ] && [ ! -L .fe14-touch ]; then echo 'Last switch attempt in One UI'; "
+                + "LC_ALL=C grep -oE '" + TOUCH + "' .fe14-touch | head -n 2; fi\n"
                 + "f=session/xnuhost.log\nif [ -f \"$f\" ] && [ ! -L \"$f\" ]; then\n"
                 + " echo 'Guest display at startup'\n"
                 + " head -c 4194304 \"$f\" | LC_ALL=C tr -d '\\000' | LC_ALL=C grep -oE 'RB_DISABLE_GPU=[01]' | head -n 1\n"
@@ -300,16 +358,7 @@ final class Stage implements AutoCloseable {
                 + "|wifi: unhandled APPLE80211 req=[0-9]+ set=[01]"
                 + "|input: power key (down|up)|side key: backlight (on|off))'; }\n"
                 + " { early | hardware | head -n 18; recent | hardware | tail -n 12; } | uniq\n"
-                + " echo 'Wireless and input events in order'\n"
-                + " LC_ALL=C tr -d '\\000' < \"$f\" | LC_ALL=C grep -oE 'ikernel: (FE Wi-Fi: ((connect|probe) failed errno [0-9]+|peer rejected|handoff failed|invalid request|no join requested|join queued|guest start (with|without) lease|session retained on guest leave|join unavailable|control unavailable)"
-                + "|wifi: guest leave req=(22|29) bytes=[0-9]+|wifi control: power [01]|net uplink: refusing malformed table208 command"
-                + "|net uplink: (published )?primary=(none|wifi|cellular|wlan[0-9]+|rmnet_data[0-9]+)( nameservers=[0-9]+)?"
-                + "|wifi control: (join done: associated|DHCP acquisition failed|DHCP lease( refused| [0-9]+s)|leave|supplicant died|link down( [(](reason [0-9]+|no carrier)[)])?|join failed(: status [0-9]+ code [0-9]+)?|join could not start(: errno [0-9]+)?|join: no result in [0-9]+ s)"
-                + "|bt: (listening|cannot listen|off|bluetoothd opened com[.]apple[.]uart[.]sk[.]bluetooth channel|com[.]apple[.]uart[.](sk[.])?bluetooth connected|guest client connected(; controller ready)?|init ok|guest client disconnected|controller left On state|HCI Reset not confirmed|HCI open failed|initial HCI Reset failed|controller did not become ready)"
-                + "|enter_image pid [0-9]+ /usr/sbin/bluetoothd|pid [0-9]+ [(]/usr/sbin/bluetoothd[)] exits, status [0-9]+"
-                + "|input: first (touch frame from /dev/input/event[0-9]+ sent to guest|contact detected on /dev/input/event[0-9]+( via slot query)?)"
-                + "|input: touchscreen reconnected on /dev/input/event[0-9]+|input: released silent touchscreen on wake"
-                + "|input /dev/input/event[0-9]+ is gone|pen: first pointer frame sent to guest)' | head -n 64\n"
+                + events()
                 + " echo 'Recent frame timings in order'\n"
                 + " recent | LC_ALL=C grep -oE '(peak gap ended us [0-9]+, )?GPU presents [0-9]+ attempted [0-9]+ ok [0-9]+ failed, IDFB [0-9]+ publications, [0-9]+ coalesced, queue [0-9]+ max-us, present [0-9]+ max-us, SwapBegin [0-9]+ paced [0-9]+ timed out, SwapEnd [0-9]+ >12[.]5ms, [0-9]+ max-us"
                 + "|WindowServer: [0-9]+ completions over a [0-9.]+ s window, the GPU ran [0-9.]+ ms, placed samples seen this long after the GPU ended it: p50 [0-9]+ ms, p95 [0-9]+ ms, p99 [0-9]+ ms, max [0-9]+ ms, mean [0-9]+ ms(; [0-9]+ placements rejected, window ended us [0-9]+)?"
