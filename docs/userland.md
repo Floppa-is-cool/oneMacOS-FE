@@ -1,6 +1,6 @@
 # iOS 27 userland for OneiOS
 
-For the [FE macOS trial](../fe/FE11.md), preflight can restore the original Bluetooth Mach services on demand when the guest daemon advertises H4/POSIX transport and the retrying audio plugin is absent. Generic Mac pruning still disables the daemon.
+For the [FE macOS trial](../fe/FE12.md), preflight can restore the original Bluetooth Mach services when the ARM64 guest daemon advertises H4/POSIX and UART transport and the retrying audio plugin is absent. FE 12 requests one start at boot with LaunchOnlyOnce, a 60-second throttle and no KeepAlive. It recognizes FE 11's exact generated on-demand job during upgrade and rollback. Generic Mac pruning still disables the daemon. The controller reads the current cache and plist through `fe-mac-jobs ROOT --bluetooth-status` without changing the guest. The job state alone cannot establish pairing.
 
 The legacy `com.apple.uart.bluetooth` control now connects to the H4 stream and supports serial settings via socket options. The separate `com.apple.uart.sk.bluetooth` path continues to use Skywalk. The transport chosen by an installed Mac guest still needs verification on the SM-X520.
 

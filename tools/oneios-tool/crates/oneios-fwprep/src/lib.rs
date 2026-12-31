@@ -62,10 +62,16 @@ pub fn dispatch(args: &[String]) -> Result<()> {
         "job" => launchd::job_cmd(rest),
         "fe-wifi-once" if rest.is_empty() => fe_session::serve(false),
         "fe-wifi-once" if rest == ["--worker"] => fe_session::serve(true),
-        "fe-mac-jobs" if rest.len() == 1 || (rest.len() == 2 && rest[1] == "--disable-bluetooth") => {
+        "fe-mac-jobs"
+            if rest.len() == 1
+                || (rest.len() == 2 && matches!(rest[1].as_str(), "--disable-bluetooth" | "--bluetooth-status")) =>
+        {
             let root = std::path::Path::new(&rest[0]);
             if root.is_symlink() || !launchd::is_mac(root) {
                 return Err(Error::Usage);
+            }
+            if rest.len() == 2 && rest[1] == "--bluetooth-status" {
+                return macos::fe_bluetooth::status(root);
             }
             let rollback = rest.len() == 2;
             if !rollback {
