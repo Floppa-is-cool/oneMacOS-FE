@@ -410,6 +410,8 @@ struct JoinState {
     network_id: Option<i32>,
     joining: bool,
     joined: bool,
+    // The vendor may finish reassociating before the worker handles a loss.
+    completed_again: bool,
     keyed: bool,
     reached: i32, // the furthest state of this join
     not_found: u32,
@@ -427,6 +429,7 @@ impl JoinState {
         self.selection = self.selection.wrapping_add(1);
         self.joining = true;
         self.joined = false;
+        self.completed_again = false;
         self.reached = 0;
         self.not_found = 0;
         self.bssid = [0; 6];
@@ -511,6 +514,13 @@ struct Shared {
     quiet: AtomicBool, // closing: no more events
 }
 
+#[derive(Debug, PartialEq)]
+enum Recovery {
+    Unavailable,
+    Select,
+    AlreadyJoined,
+}
+
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, JoinState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -519,6 +529,26 @@ impl Shared {
         if let (Some(f), false) = (&self.events, self.quiet.load(Ordering::Relaxed)) {
             f(selection, e)
         }
+    }
+
+    fn begin_recovery(&self) -> Recovery {
+        let mut s = self.lock();
+        if s.dead || s.network_id.is_none() || s.joining {
+            return Recovery::Unavailable;
+        }
+        if !s.completed_again {
+            s.start_selection();
+            return Recovery::Select;
+        }
+        // Consume a fresh COMPLETED for this network exactly once. Stamp the
+        // event anew so queued callbacks from before the loss cannot win.
+        s.completed_again = false;
+        s.selection = s.selection.wrapping_add(1);
+        s.joined = true;
+        let selection = s.selection;
+        drop(s);
+        self.emit(selection, Event::Joined);
+        Recovery::AlreadyJoined
     }
 
     /// A callback of the supplicant (the looper thread; one-way calls, in order).
@@ -558,6 +588,8 @@ impl Shared {
                         s.frequency = e.frequency;
                     }
                     s.reached = s.reached.max(e.state);
+                    s.completed_again =
+                        !s.joined && !s.joining && e.state == ST_COMPLETED && s.network_id == Some(e.id);
                     if e.state == ST_COMPLETED && s.joining {
                         s.joining = false;
                         s.joined = true;
@@ -573,6 +605,9 @@ impl Shared {
                 }
                 CB_BSS_FREQUENCY_CHANGED => s.frequency = e.frequency,
                 CB_DISCONNECTED => {
+                    s.completed_again = false;
+                    s.bssid = [0; 6];
+                    s.frequency = 0;
                     if s.joined {
                         s.joined = false;
                         event = Some(Event::Disconnected { code: e.code });
@@ -930,6 +965,7 @@ impl Supplicant {
         let dead = {
             let mut s = self.shared.lock();
             s.network_id = None;
+            s.completed_again = false;
             s.joining = false;
             s.joined = false;
             s.dead
@@ -972,6 +1008,23 @@ impl Supplicant {
             .reselect(&self.shared, |code, p| self.conn.call_void(n, code, p))
             .inspect_err(|e| br_error!("wifi: supplicant: automatic reselection: {}", why(*e)))
             .unwrap_or(false)
+    }
+
+    /// Recover the existing ephemeral network after link loss. Never
+    /// add a network or request a new credential. The worker owns timeout
+    /// and teardown, including a failed select.
+    pub fn reconnect_selected(&mut self) -> bool {
+        match self.shared.begin_recovery() {
+            Recovery::Unavailable => false,
+            Recovery::AlreadyJoined => true,
+            Recovery::Select => {
+                if let Some(h) = self.hidl.as_mut() {
+                    return h.select().is_ok();
+                }
+                let Some(n) = self.network else { return false };
+                self.call(n, NET_SELECT, &parcel_empty(SUP_STA_NETWORK), Some("select")).is_ok()
+            }
+        }
     }
 
     fn join_network(&mut self, join: &OwJoin, ies: Option<&[u8]>, target: Option<[u8; 6]>) -> Result<(), i32> {
@@ -1535,6 +1588,38 @@ mod tests {
         shared.lock().start_selection();
         shared.callback(&current);
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(1, Event::Joined), (2, Event::Joined)]);
+    }
+
+    #[test]
+    fn reconnect_consumes_only_a_fresh_vendor_completion_for_the_same_network() {
+        let mut shared = joining();
+        let (tx, rx) = std::sync::mpsc::channel();
+        shared.events = Some(Box::new(move |selection, e| tx.send((selection, e)).unwrap()));
+        assert_eq!(shared.begin_recovery(), Recovery::Unavailable);
+        shared.lock().network_id = Some(7);
+        assert_eq!(shared.begin_recovery(), Recovery::Unavailable);
+        let mut current =
+            SupEvent { kind: CB_STATE_CHANGED, id: 7, state: ST_COMPLETED, bssid: [2; 6], ..Default::default() };
+        let lost = SupEvent { kind: CB_DISCONNECTED, code: 4, ..Default::default() };
+        shared.callback(&current);
+        shared.callback(&lost);
+        current.bssid = [6; 6];
+        shared.callback(&current);
+        assert_eq!(shared.begin_recovery(), Recovery::AlreadyJoined);
+        shared.callback(&current);
+        assert_eq!(shared.lock().association(), Some(([6; 6], 0)));
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [(0, Event::Joined), (0, Event::Disconnected { code: 4 }), (1, Event::Joined)]
+        );
+        shared.callback(&lost);
+        shared.callback(&SupEvent { id: 8, ..current });
+        assert_eq!(shared.begin_recovery(), Recovery::Select);
+        assert!(shared.lock().association().is_none());
+        shared.callback(&current);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(1, Event::Disconnected { code: 4 }), (2, Event::Joined)]);
+        shared.lock().dead = true;
+        assert_eq!(shared.begin_recovery(), Recovery::Unavailable);
     }
 
     #[test]

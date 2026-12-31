@@ -7243,6 +7243,8 @@ Samsung bridges and Treble haptics. Both profiles require iKernel and hardware M
 
 ## SM-X520 Wi-Fi experiment
 
+[FE14](../fe/FE14-wifi.md) extends the FE13 managed session described below. A transient carrier sample schedules a recheck. Confirmed loss withdraws the old routes and permits a bounded recovery on the selected vendor network when the launcher requested it. The initial address and the three-minute follow-up each trigger a read-only interface, route and resolver check. The tablet also has independent [touch](../fe/FE14-touch.md) and [Bluetooth](../fe/FE14-bt.md) procedures.
+
 The [FE profile](../fe/README.md) matches SM-X520, gts10fewifi and Exynos 1580 together. Treble display discovery keeps SGPU separate from Exynos DSI. The direct mouse reader can query protocol B slots on fresh motion without a tracking ID. A failed resync after dropped events releases a stale drag. Neither digitizer needs an exclusive grab or a power write. See [FE 11 verification](../fe/FE11.md) for Wi-Fi, Bluetooth and input tests.
 
 On the FE macOS path, an input directory watch is armed before initial discovery. A removed touchscreen ends its drag. The reader looks for `sec_touchscreen` again on removal and when device nodes appear or change permissions. A short Side wake can refresh a reader that has never seen contact or sent a frame. On that explicit wake, FE 12 releases the silent touch descriptor before reopening it so the driver can see a last close and first open. If the device is absent, the Side reader and directory watch stay live for a later reconnect. A rejected pointer down before the guest link opens can be sent again on the next live report.

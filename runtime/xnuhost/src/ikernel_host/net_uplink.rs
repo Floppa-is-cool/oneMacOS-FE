@@ -3204,6 +3204,8 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(20);
 const AP_SEARCH: Duration = Duration::from_secs(6);
 /// While joined: the signal and carrier are sampled this often (the hosted host's OW_STATE is every 2 s).
 const SIGNAL_PERIOD: Duration = Duration::from_secs(3);
+const FE_STABILITY_CHECK: Duration = Duration::from_secs(180);
+const FE_MAX_RECOVERIES: u8 = 3;
 /// A new RSSI_CHANGED record when the RSSI moved by this many dB (or the rate by a quarter).
 const RSSI_STEP_DB: i32 = 3;
 /// Check for modem bearer changes even when Wi-Fi is idle.
@@ -3620,6 +3622,11 @@ trait Radio: Send {
     fn reselect(&mut self) -> bool {
         false
     }
+    /// Attempt the same ephemeral network without replaying credentials.
+    fn reconnect(&mut self) -> bool {
+        false
+    }
+    fn fe_check(&self, _elapsed: Duration) {}
     /// Snapshot from the supplicant's completion, without waiting on IP setup.
     fn association(&self) -> Option<([u8; 6], u32)> {
         None
@@ -4158,6 +4165,14 @@ struct Pending {
     keyed: bool,
 }
 
+#[derive(Default)]
+struct FeRecovery {
+    active: bool,
+    attempts: u8,
+    low_carrier: bool,
+    check: Option<Instant>,
+}
+
 /// The worker: carries out the radio's commands one at a time, keeps [`LiveWifi`] and posts the events.
 struct Worker {
     ctl: Arc<Ctl>,
@@ -4167,6 +4182,7 @@ struct Worker {
     next_sample: Option<Instant>,
     /// The last RSSI_CHANGED record's (RSSI, rate); None: the next joined state posts one.
     signal_sent: Option<(i32, u32)>,
+    fe: FeRecovery,
 }
 
 impl Worker {
@@ -4311,8 +4327,8 @@ impl Worker {
     }
 
     // DHCP never tears down a healthy Wi-Fi association. Publish only actual IP address changes.
-    fn update_address(&self, link: Option<&InterfaceLink>) {
-        let Some(_admission) = self.ctl.join_publication() else { return };
+    fn update_address(&mut self, link: Option<&InterfaceLink>) {
+        let Some(admission) = self.ctl.join_publication() else { return };
         if self.ctl.lease_wait.cancelled() {
             // A matching radio disconnect can race a successful lease
             // while its event is still in the worker queue.
@@ -4349,6 +4365,13 @@ impl Worker {
             }
             if let Some((ip, prefix)) = new {
                 self.ctl.post_inet(KEV_INET_NEW_ADDR, ip, prefix);
+            }
+            drop(admission);
+            if self.fe.active {
+                self.fe.check = new.map(|_| Instant::now());
+                if new.is_some() {
+                    self.radio.fe_check(Duration::ZERO);
+                }
             }
         }
     }
@@ -4451,6 +4474,7 @@ impl Worker {
     }
 
     fn join(&mut self, req: JoinRequest, source: JoinSource) {
+        self.fe = FeRecovery { active: source == JoinSource::FeSession, ..Default::default() };
         // A request admitted during power-up can outlive a failed radio start.
         if !self.ctl.with_live(|l| l.powered) {
             self.publish_failure(ASSOC_FAILED, req.modern, req.bssid);
@@ -4583,6 +4607,7 @@ impl Worker {
     }
 
     fn retire_association(&mut self) {
+        self.fe = FeRecovery::default();
         self.next_sample = None;
         self.signal_sent = None;
         if let Some(p) = self.pending.take() {
@@ -4649,8 +4674,7 @@ impl Worker {
                     self.join_failed(ASSOC_FAILED);
                 } else if self.ctl.with_live(|l| l.link == LINK_UP) {
                     logi!("ikernel: wifi control: link down (reason {})", code);
-                    self.radio.link_lost();
-                    self.left(true, code);
+                    self.lost(code);
                 }
             }
             SupEvent::Died => {
@@ -4714,17 +4738,90 @@ impl Worker {
         }
     }
 
+    // A real loss always withdraws the old address, route and DNS. Only
+    // the FE app's opt-in session may reselect. No key survives in Worker.
+    fn lost(&mut self, code: u32) {
+        self.next_sample = None;
+        self.signal_sent = None;
+        self.fe.low_carrier = false;
+        self.fe.check = None;
+        self.radio.link_lost();
+        let selection = self.radio.selection();
+        let ctl = self.ctl.clone();
+        let Some(admission) = ctl.join_publication() else { return };
+        let old = ctl.live_snapshot();
+        if old.link != LINK_UP {
+            return;
+        }
+        let keep = self.fe.active && ctl.fe_keep.load(Ordering::Relaxed);
+        ctl.clear_link(None, true, code);
+        if !keep || admission.iter().any(|c| matches!(c, Cmd::Sup(id, SupEvent::Died) if *id == selection)) {
+            return;
+        }
+        if self.fe.attempts >= FE_MAX_RECOVERIES {
+            drop(admission);
+            logi!("ikernel: FE Wi-Fi: reconnect limit");
+            self.radio.leave();
+            return;
+        }
+        self.fe.attempts += 1;
+        ctl.fe_keep.store(true, Ordering::Relaxed);
+        ctl.with_live(|l| {
+            l.link = LINK_AUTH;
+            l.assoc_result = ASSOC_RUNNING;
+            l.ssid = old.ssid.clone();
+            l.keyed = old.keyed;
+        });
+        self.pending = Some(Pending {
+            ssid: old.ssid,
+            bssid: [0; 6],
+            deadline: Instant::now() + JOIN_TIMEOUT,
+            reselect_at: None,
+            modern: true,
+            keyed: old.keyed,
+        });
+        drop(admission);
+        // The vendor call may synchronously enqueue a completion. Never
+        // hold the command lock across it. Existing join cancellation,
+        // selection matching and lease admission apply to this retry too.
+        if ctl.join_publication().is_none() {
+            return;
+        }
+        logi!("ikernel: FE Wi-Fi: reconnect attempt {}", self.fe.attempts);
+        if !self.radio.reconnect() {
+            logi!("ikernel: FE Wi-Fi: reconnect unavailable");
+            self.radio.leave();
+            self.join_failed(ASSOC_FAILED);
+        }
+    }
+
     fn sample(&mut self) {
         if !self.ctl.with_live(|l| l.link == LINK_UP) {
             self.next_sample = None;
             return;
         }
         let (carrier, info) = self.radio.sample();
+        self.sample_link(carrier, info);
+    }
+
+    fn sample_link(&mut self, carrier: bool, info: NlLinkInfo) {
         if !carrier {
+            if self.fe.active && self.ctl.fe_keep.load(Ordering::Relaxed) && !self.fe.low_carrier {
+                // A scan or roam can briefly drop station/carrier telemetry.
+                // An explicit disconnect callback still takes effect immediately.
+                self.fe.low_carrier = true;
+                self.next_sample = Some(Instant::now() + SIGNAL_PERIOD);
+                logi!("ikernel: FE Wi-Fi: carrier recheck");
+                return;
+            }
             logi!("ikernel: wifi control: link down (no carrier)");
-            self.radio.link_lost();
-            self.left(true, 0);
+            self.lost(0);
             return;
+        }
+        self.fe.low_carrier = false;
+        if let Some(start) = self.fe.check.filter(|s| s.elapsed() >= FE_STABILITY_CHECK) {
+            self.fe.check = None;
+            self.radio.fe_check(start.elapsed());
         }
         let Some(_admission) = self.ctl.join_publication() else { return };
         let (st, changed) = self.ctl.with_live(|l| {
@@ -4811,6 +4908,7 @@ impl WifiControl {
             reuse_done_at: None,
             next_sample: joined.then(|| Instant::now() + SIGNAL_PERIOD),
             signal_sent: None,
+            fe: FeRecovery::default(),
         };
         let worker = std::thread::Builder::new().name("wifi-ctl-radio".into()).spawn(move || worker.run());
         let worker = match worker {
@@ -5363,6 +5461,32 @@ impl Radio for RealRadio {
 
     fn reselect(&mut self) -> bool {
         self.supplicant.as_mut().is_some_and(Supplicant::try_unpin_and_reselect)
+    }
+
+    fn reconnect(&mut self) -> bool {
+        self.supplicant.as_mut().is_some_and(Supplicant::reconnect_selected)
+    }
+
+    fn fe_check(&self, elapsed: Duration) {
+        let Some(wifi) = &self.plan.wifi else { return };
+        let assigned =
+            query_iface_ipv4(&wifi.ifname).is_some_and(|(ip, _, prefix)| (ip, prefix) == (wifi.ip, wifi.prefix));
+        let default = self.installed.wifi.is_some()
+            && self.restore.installed_rule_v4
+            && wifi.gateway.is_some()
+            && run_cmd_stdout("ip", &["-4", "route", "show", "table", &TABLE_IKERNEL.to_string(), "dev", &wifi.ifname])
+                .is_some_and(|routes| parse_ip_route_gateway(&routes, &wifi.ifname) == wifi.gateway);
+        let resolvers = std::fs::read_to_string(&self.restore.resolv_conf)
+            .is_ok_and(|value| value == format_resolv_conf(&self.installed.dns));
+        // Host observations only, never network identity or traffic.
+        logi!(
+            "ikernel: FE Wi-Fi: link ipv4={} gateway={} default={} nameservers={} elapsed_s={}",
+            u8::from(assigned),
+            u8::from(wifi.gateway.is_some()),
+            u8::from(default),
+            if resolvers { self.installed.dns.len() } else { 0 },
+            elapsed.as_secs()
+        );
     }
 
     fn association(&self) -> Option<([u8; 6], u32)> {
@@ -6657,6 +6781,17 @@ unreachable default dev lo table 254 metric 4278198272\n";
             self.note("automatic".into());
             true
         }
+        fn reconnect(&mut self) -> bool {
+            self.selection += 1;
+            self.note("reconnect".into());
+            self.sink.push(self.selection, SupEvent::Joined);
+            true
+        }
+        fn fe_check(&self, elapsed: Duration) {
+            if elapsed >= FE_STABILITY_CHECK {
+                self.note("stability".into());
+            }
+        }
         fn power(&mut self, on: bool) -> Result<(), i32> {
             self.note(format!("power {}", u8::from(on)));
             Ok(())
@@ -6779,6 +6914,7 @@ unreachable default dev lo table 254 metric 4278198272\n";
                 reuse_done_at: None,
                 next_sample: None,
                 signal_sent: None,
+                fe: FeRecovery::default(),
             };
             let step = |worker: &mut Worker| {
                 let cmd = ctl.queue.lock().unwrap().pop_front().unwrap();
@@ -6837,6 +6973,7 @@ unreachable default dev lo table 254 metric 4278198272\n";
                 reuse_done_at: None,
                 next_sample: None,
                 signal_sent: None,
+                fe: FeRecovery::default(),
             };
             let next = || ctl.queue.lock().unwrap().pop_front().unwrap();
             assert_eq!(ctl.request(-1, CTL_OP_JOIN, previous).unwrap().0, 0);
@@ -7010,6 +7147,7 @@ unreachable default dev lo table 254 metric 4278198272\n";
             reuse_done_at: None,
             next_sample: None,
             signal_sent: None,
+            fe: FeRecovery::default(),
         };
         worker.store_scan(dual_band(Instant::now()).list, true);
         let req = jreq(b"Home", KEY_PMK, &[1; 32], true);
@@ -7061,6 +7199,7 @@ unreachable default dev lo table 254 metric 4278198272\n";
             reuse_done_at: None,
             next_sample: None,
             signal_sent: None,
+            fe: FeRecovery::default(),
         };
         let p = Pending {
             ssid: b"Home\xff".to_vec(),
@@ -7150,6 +7289,7 @@ unreachable default dev lo table 254 metric 4278198272\n";
             reuse_done_at: None,
             next_sample: None,
             signal_sent: None,
+            fe: FeRecovery::default(),
         };
         let packet = jreq(b"Home", KEY_PASSPHRASE, b"test-only", true).encode();
         assert_eq!(transfer(&packet), "join queued");
@@ -7167,15 +7307,28 @@ unreachable default dev lo table 254 metric 4278198272\n";
     }
 
     #[test]
-    fn fe_managed_join_keeps_dhcp_on_policy_leave_but_respects_off_loss_and_replacement() {
-        for end in ["off", "replacement", "lost", "failed", "unmanaged"] {
+    fn fe_managed_join_keeps_dhcp_on_policy_leave_and_bounds_loss_recovery() {
+        for end in [
+            "off",
+            "replacement",
+            "lost",
+            "failed",
+            "unmanaged",
+            "unmanaged loss",
+            "died",
+            "off during retry",
+            "replace during retry",
+            "timeout",
+        ] {
+            let managed = !end.starts_with("unmanaged");
             let ctl = Arc::new(Ctl::new(LiveWifi::from_link(true, None, false, None, *b"IN")));
             let sink = SupSink::new();
             sink.forward_to(&ctl);
+            let log = Arc::new(Mutex::new(Vec::new()));
             let mut worker = Worker {
                 ctl: ctl.clone(),
                 radio: Box::new(FakeRadio {
-                    log: Arc::new(Mutex::new(Vec::new())),
+                    log: log.clone(),
                     sink,
                     scan: dual_band(Instant::now()).list,
                     selection: 0,
@@ -7185,9 +7338,10 @@ unreachable default dev lo table 254 metric 4278198272\n";
                 reuse_done_at: None,
                 next_sample: None,
                 signal_sent: None,
+                fe: FeRecovery::default(),
             };
             let mut packet = jreq(b"Home", KEY_PASSPHRASE, b"test-only", true).encode();
-            if end != "unmanaged" {
+            if managed {
                 packet[105] |= 2;
             }
             assert_eq!(ctl.queue_join(&packet, JoinSource::FeSession), 0);
@@ -7201,12 +7355,12 @@ unreachable default dev lo table 254 metric 4278198272\n";
                 assert_eq!(leave(), 0);
                 continue;
             }
-            if end != "unmanaged" {
+            if managed {
                 assert_eq!(leave(), -libc::EBUSY);
             }
             worker.handle(next());
             assert!(ctl.wait_fe_lease(Duration::ZERO));
-            if end != "unmanaged" {
+            if managed {
                 assert_eq!(leave(), -libc::EBUSY);
                 assert!(ctl.live_snapshot().ipv4.is_some());
                 assert!(ctl.queue.lock().unwrap().is_empty());
@@ -7217,7 +7371,68 @@ unreachable default dev lo table 254 metric 4278198272\n";
                     ctl.request(-1, CTL_OP_SET_POWER, &[0]);
                     worker.handle(next());
                 }
-                "lost" => worker.supplicant_event(SupEvent::Disconnected { code: 4 }),
+                "lost" => {
+                    worker.sample_link(false, NlLinkInfo::default());
+                    assert!(ctl.wait_fe_lease(Duration::ZERO));
+                    worker.sample();
+                    worker.sample_link(false, NlLinkInfo::default());
+                    assert!(ctl.wait_fe_lease(Duration::ZERO));
+                    for attempt in 1..=FE_MAX_RECOVERIES {
+                        let old = worker.radio.selection();
+                        if attempt == 1 {
+                            worker.sample_link(false, NlLinkInfo::default());
+                        } else {
+                            ctl.enqueue(Cmd::Sup(old, SupEvent::Disconnected { code: 4 }));
+                            worker.handle(next());
+                        }
+                        assert_eq!(worker.fe.attempts, attempt);
+                        assert_eq!(leave(), -libc::EBUSY);
+                        assert!(ctl.live_snapshot().ipv4.is_none());
+                        assert!(worker.fe.check.is_none());
+                        worker.handle(Cmd::Sup(old, SupEvent::Joined)); // obsolete completion
+                        assert!(!ctl.wait_fe_lease(Duration::ZERO));
+                        worker.handle(next());
+                        assert!(ctl.wait_fe_lease(Duration::ZERO));
+                        assert!(worker.fe.check.is_some());
+                    }
+                    worker.fe.check = Some(Instant::now() - FE_STABILITY_CHECK);
+                    worker.sample();
+                    worker.sample();
+                    worker.supplicant_event(SupEvent::Disconnected { code: 4 });
+                    assert!(worker.pending.is_none());
+                    let calls = log.lock().unwrap();
+                    let count = |name| calls.iter().filter(|s| s.as_str() == name).count();
+                    assert_eq!(count("reconnect"), 3);
+                    assert_eq!(count("configure len=4"), 4);
+                    assert_eq!(count("stability"), 1);
+                    assert_eq!(count("leave"), 1);
+                }
+                "unmanaged loss" | "died" => {
+                    worker.supplicant_event(if managed { SupEvent::Died } else { SupEvent::Disconnected { code: 4 } });
+                    assert!(worker.pending.is_none());
+                    assert_eq!(worker.fe.attempts, 0);
+                }
+                "off during retry" | "replace during retry" | "timeout" => {
+                    worker.supplicant_event(SupEvent::Disconnected { code: 4 });
+                    assert!(worker.pending.is_some());
+                    match end {
+                        "timeout" => {
+                            worker.pending.as_mut().unwrap().deadline = Instant::now();
+                            worker.timers();
+                        }
+                        "off during retry" => {
+                            ctl.request(-1, CTL_OP_SET_POWER, &[0]);
+                        }
+                        _ => assert_eq!(ctl.request(-1, CTL_OP_JOIN, &packet).unwrap().0, 0),
+                    }
+                    worker.handle(next()); // completion raced a superseding command or timeout
+                    assert!(!ctl.wait_fe_lease(Duration::ZERO));
+                    assert_eq!(log.lock().unwrap().iter().filter(|s| s.starts_with("configure")).count(), 1);
+                    if end == "off during retry" {
+                        worker.handle(next());
+                        assert!(!ctl.live_snapshot().powered);
+                    }
+                }
                 "replacement" => assert_eq!(ctl.request(-1, CTL_OP_JOIN, &packet).unwrap().0, 0),
                 _ => {}
             }
@@ -7285,6 +7500,7 @@ unreachable default dev lo table 254 metric 4278198272\n";
                 reuse_done_at: None,
                 next_sample: None,
                 signal_sent: None,
+                fe: FeRecovery::default(),
             };
             let next = || ctl.queue.lock().unwrap().pop_front().unwrap();
             ctl.request(-1, CTL_OP_SCAN, &[0]);
@@ -7324,6 +7540,7 @@ unreachable default dev lo table 254 metric 4278198272\n";
             reuse_done_at: None,
             next_sample: None,
             signal_sent: None,
+            fe: FeRecovery::default(),
         };
         let request = |bytes: &[u8]| assert_eq!(ctl.request(-1, CTL_OP_SCAN, bytes).unwrap().0, 0);
         let next = || ctl.queue.lock().unwrap().pop_front().unwrap();
@@ -7372,6 +7589,7 @@ unreachable default dev lo table 254 metric 4278198272\n";
             reuse_done_at: None,
             next_sample: None,
             signal_sent: None,
+            fe: FeRecovery::default(),
         };
         worker.store_scan(vec![ScannedBss::default()], true);
         let join = jreq(b"Cafe", KEY_NONE, &[], true).encode();
@@ -7421,6 +7639,7 @@ unreachable default dev lo table 254 metric 4278198272\n";
             reuse_done_at: None,
             next_sample: None,
             signal_sent: None,
+            fe: FeRecovery::default(),
         };
         let next = || ctl.queue.lock().unwrap().pop_front().unwrap();
         let join = jreq(b"Home", KEY_PASSPHRASE, b"test-only", true).encode();
@@ -7594,6 +7813,7 @@ unreachable default dev lo table 254 metric 4278198272\n";
             reuse_done_at: None,
             next_sample: None,
             signal_sent: None,
+            fe: FeRecovery::default(),
         };
         let next = || ctl.queue.lock().unwrap().pop_front().unwrap();
         let wait = &ctl.lease_wait;
@@ -7959,6 +8179,7 @@ unreachable default dev lo table 254 metric 4278198272\n";
             reuse_done_at: None,
             next_sample: None,
             signal_sent: None,
+            fe: FeRecovery::default(),
         };
 
         // Initial scan populates cache, then simulate association (LINK_UP) and age cache past 8 s (SCAN_REUSE).
