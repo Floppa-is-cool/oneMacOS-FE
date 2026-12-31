@@ -339,8 +339,16 @@ impl FeSession {
 
     pub(super) fn finish(self, net: Option<&NetUplink>) {
         let ctl = net.and_then(|n| n.control.as_ref()).map(|c| c.ctl.as_ref());
+        // Close the digitizer relay promptly. Only a requested FE join may
+        // delay guest startup, and never for the full DHCP retry period.
         let result = self.receive(ctl);
         logi!("ikernel: FE Wi-Fi: {}", result);
+        if result == "join queued" {
+            if let Some(ctl) = ctl {
+                let ready = ctl.wait_fe_lease(Duration::from_secs(12));
+                logi!("ikernel: FE Wi-Fi: guest start {}", if ready { "with lease" } else { "without lease" });
+            }
+        }
     }
 
     fn receive(mut self, ctl: Option<&Ctl>) -> &'static str {
@@ -3791,6 +3799,9 @@ struct Client {
 /// The control's shared state: the server thread, the worker thread and [`NetUplink`].
 struct Ctl {
     live: Mutex<LiveWifi>,
+    fe_ready: Condvar,
+    // Access only under the queue lock. The launcher owns this one association.
+    fe_keep: AtomicBool,
     scan: Mutex<ScanCache>,
     queue: Mutex<VecDeque<Cmd>>,
     lease_wait: LeaseWait,
@@ -3815,6 +3826,8 @@ impl Ctl {
     fn new(initial: LiveWifi) -> Self {
         Ctl {
             live: Mutex::new(initial),
+            fe_ready: Condvar::new(),
+            fe_keep: AtomicBool::new(false),
             scan: Mutex::new(ScanCache::default()),
             queue: Mutex::new(VecDeque::new()),
             lease_wait: LeaseWait::new(),
@@ -3828,6 +3841,20 @@ impl Ctl {
         }
     }
 
+    // Called before launchd and the Mac DNS publisher take their first snapshot.
+    // Wait on a separate condition variable so we cannot steal a worker wakeup.
+    fn wait_fe_lease(&self, limit: Duration) -> bool {
+        let live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        let ready = |l: &LiveWifi| l.link == LINK_UP && l.ipv4.is_some() && !l.dns.is_empty();
+        let (live, _) = self
+            .fe_ready
+            .wait_timeout_while(live, limit, |l| {
+                l.powered && matches!(l.link, LINK_AUTH | LINK_ASSOC | LINK_UP) && !ready(l)
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        ready(&live)
+    }
+
     fn live_snapshot(&self) -> LiveWifi {
         self.live.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
@@ -3835,7 +3862,11 @@ impl Ctl {
     fn with_live<R>(&self, f: impl FnOnce(&mut LiveWifi) -> R) -> R {
         let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
         let old = (live.powered, awdl_infra(&live));
+        let state = (live.link, live.ipv4, live.dns.is_empty());
         let result = f(&mut live);
+        if state != (live.link, live.ipv4, live.dns.is_empty()) {
+            self.fe_ready.notify_all();
+        }
         let new = (live.powered, awdl_infra(&live));
         if old != new {
             self.coex.infra.store(new.1, Ordering::Release);
@@ -3881,14 +3912,22 @@ impl Ctl {
     /// Acknowledge a guest power or disconnect request against the same state
     /// used by GET_STATE and CURRENT_BSS. The worker may be waiting for DHCP.
     /// The control thread never waits for the supplicant to dismantle a link.
-    fn request_link_change(&self, power: Option<bool>) {
+    fn request_link_change(&self, power: Option<bool>) -> i32 {
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        // Apple80211 sends the same leave for policy and manual disassociation.
+        // Return a real error for a managed association. Power off, replacing
+        // the network and physical loss always win, including during DHCP.
+        if power.is_none() && self.fe_keep.load(Ordering::Relaxed) {
+            logi!("ikernel: FE Wi-Fi: session retained on guest leave");
+            return -libc::EBUSY;
+        }
         if self.clear_link(power, false, 0) {
             self.lease_wait.cancel();
             queue.push_back(power.map_or(Cmd::Disconnect, Cmd::Power));
             drop(queue);
             self.cv.notify_all();
         }
+        0
     }
 
     /// Called under the command queue lock. None disconnects the current
@@ -3912,6 +3951,7 @@ impl Ctl {
         }) else {
             return false;
         };
+        self.fe_keep.store(false, Ordering::Relaxed);
         {
             let mut cache = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
             cache.current = None;
@@ -4007,6 +4047,9 @@ impl Ctl {
             }
             return -libc::ENXIO;
         }
+        // Bit 1 of the FE relay's final flags byte requests session ownership.
+        // Guest requests cannot opt in via the public control socket.
+        self.fe_keep.store(source == JoinSource::FeSession && payload[105] & 2 != 0, Ordering::Relaxed);
         // The join is under way from the request on: ASSOCIATE_RESULT reads "running" at once.
         self.scan.lock().unwrap_or_else(PoisonError::into_inner).last_deauth = [0; 10];
         self.with_live(|l| {
@@ -4092,10 +4135,7 @@ impl Ctl {
                 Some((0, encode_scan_page(cache.generation, &cache.list, start, elapsed)))
             }
             CTL_OP_JOIN => Some((self.queue_join(payload, JoinSource::Guest), Vec::new())),
-            CTL_OP_DISCONNECT => {
-                self.request_link_change(None);
-                Some((0, Vec::new()))
-            }
+            CTL_OP_DISCONNECT => Some((self.request_link_change(None), Vec::new())),
             CTL_OP_SCAN_CLEAR => {
                 let mut cache = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
                 cache.list.clear();
@@ -4525,6 +4565,7 @@ impl Worker {
 
     fn publish_failure(&self, result: u8, modern: bool, bssid: [u8; 6]) {
         let Some(_admission) = self.ctl.join_publication() else { return };
+        self.ctl.fe_keep.store(false, Ordering::Relaxed);
         self.ctl.with_live(|l| {
             l.set_down();
             l.assoc_result = result;
@@ -4613,6 +4654,7 @@ impl Worker {
                 }
             }
             SupEvent::Died => {
+                logi!("ikernel: wifi control: supplicant died");
                 if self.pending.is_some() {
                     self.join_failed(ASSOC_FAILED);
                 } else if self.ctl.with_live(|l| l.link == LINK_UP) {
@@ -7122,6 +7164,66 @@ unreachable default dev lo table 254 metric 4278198272\n";
         assert_eq!(live.ipv4, Some((Ipv4Addr::new(192, 168, 7, 20), 24)));
         assert_eq!(live.gateway, Some(Ipv4Addr::new(192, 168, 7, 1)));
         assert_eq!(live.dns, vec![Ipv4Addr::new(192, 168, 7, 1)]);
+    }
+
+    #[test]
+    fn fe_managed_join_keeps_dhcp_on_policy_leave_but_respects_off_loss_and_replacement() {
+        for end in ["off", "replacement", "lost", "failed", "unmanaged"] {
+            let ctl = Arc::new(Ctl::new(LiveWifi::from_link(true, None, false, None, *b"IN")));
+            let sink = SupSink::new();
+            sink.forward_to(&ctl);
+            let mut worker = Worker {
+                ctl: ctl.clone(),
+                radio: Box::new(FakeRadio {
+                    log: Arc::new(Mutex::new(Vec::new())),
+                    sink,
+                    scan: dual_band(Instant::now()).list,
+                    selection: 0,
+                    address_ready: None,
+                }),
+                pending: None,
+                reuse_done_at: None,
+                next_sample: None,
+                signal_sent: None,
+            };
+            let mut packet = jreq(b"Home", KEY_PASSPHRASE, b"test-only", true).encode();
+            if end != "unmanaged" {
+                packet[105] |= 2;
+            }
+            assert_eq!(ctl.queue_join(&packet, JoinSource::FeSession), 0);
+            let leave = || ctl.request(-1, CTL_OP_DISCONNECT, &[]).unwrap().0;
+            let next = || ctl.queue.lock().unwrap().pop_front().unwrap();
+            assert!(!ctl.wait_fe_lease(Duration::ZERO));
+            worker.handle(next());
+            if end == "failed" {
+                worker.join_failed(ASSOC_FAILED);
+                assert!(!ctl.wait_fe_lease(Duration::ZERO));
+                assert_eq!(leave(), 0);
+                continue;
+            }
+            if end != "unmanaged" {
+                assert_eq!(leave(), -libc::EBUSY);
+            }
+            worker.handle(next());
+            assert!(ctl.wait_fe_lease(Duration::ZERO));
+            if end != "unmanaged" {
+                assert_eq!(leave(), -libc::EBUSY);
+                assert!(ctl.live_snapshot().ipv4.is_some());
+                assert!(ctl.queue.lock().unwrap().is_empty());
+                assert!(!ctl.lease_wait.cancelled());
+            }
+            match end {
+                "off" => {
+                    ctl.request(-1, CTL_OP_SET_POWER, &[0]);
+                    worker.handle(next());
+                }
+                "lost" => worker.supplicant_event(SupEvent::Disconnected { code: 4 }),
+                "replacement" => assert_eq!(ctl.request(-1, CTL_OP_JOIN, &packet).unwrap().0, 0),
+                _ => {}
+            }
+            assert_eq!(leave(), 0);
+            assert!(!ctl.wait_fe_lease(Duration::ZERO));
+        }
     }
 
     #[test]

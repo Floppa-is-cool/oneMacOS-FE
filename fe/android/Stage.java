@@ -24,6 +24,7 @@ final class Stage implements AutoCloseable {
     private static final String FE9_LIST = "d1853cafbb7c7625fbbb749795eaab620917184236a48054cf66dfe991687f9d";
     private static final String FE10_LIST = "af7773cd1f2a230da716ddab287c6e7533366c6b7b9b2e01b259cbce8f241460";
     private static final String FE11_LIST = "57693c0e5d297d9663036746ee2c5c20cf8113a9cc7d7404c0c6905bd6dcd49f";
+    private static final String FE12_LIST = "b0e8ee0abdd1a71213dc962336d50af15a329b5d602b595560367035bf771eb7";
     private static final String ROOT =
         "set -eu\numask 077\n[ \"$(id -u)\" = 0 ] || { echo 'Temporary root required'; exit 2; }\n"
         + "[ \"$(getprop ro.product.model):$(getprop ro.product.device)\" = SM-X520:gts10fewifi ] || exit 2\n"
@@ -53,7 +54,7 @@ final class Stage implements AutoCloseable {
     Stage(String apk, boolean rollback, Consumer<String> report) throws IOException {
         this.rollback = rollback;
         list = rollback ? FE7_LIST : Pins.LIST;
-        version = rollback ? "0.1.125-fe7" : "0.1.125-fe12";
+        version = rollback ? "0.1.125-fe7" : "0.1.125-fe13";
         owner = "[ ! -L .fe-owner ] && [ \"$(cat .fe-owner)\" = " + list
             + " ] || { echo 'Existing OneiOS stage left untouched'; exit 2; }\n";
         this.report = report;
@@ -149,7 +150,7 @@ final class Stage implements AutoCloseable {
     // The existing installer replaces runtime/ only. Never remove the guest or scratch directory.
     private String upgrade(String priorList) {
         if (priorList.equals(list)) return "";
-        String undoBluetooth = rollback && (priorList.equals(Pins.LIST) || priorList.equals(FE11_LIST))
+        String undoBluetooth = rollback && (priorList.equals(Pins.LIST) || priorList.equals(FE11_LIST) || priorList.equals(FE12_LIST))
             ? "[ ! -L runtime/bin ] && [ ! -L runtime/bin/oneios-tool ] && [ ! -L ikernel-macos-root ] || exit 2\n"
                 + "if [ -f ikernel-macos-root/sbin/launchd ]; then\n"
                 + " ./runtime/bin/oneios-tool fwprep fe-mac-jobs ikernel-macos-root --disable-bluetooth\nfi\n"
@@ -171,10 +172,10 @@ final class Stage implements AutoCloseable {
         String fresh = "if [ ! -e \"$s\" ] && [ ! -L \"$s\" ]; then\n"
                 + " if pidof xnuhost ikernel >/dev/null; then exit 2; fi\n"
                 + " mkdir -m 700 \"$s\"\n" + ENTER + " echo " + list + " > .fe-owner\nfi\n";
-        String migrate = rollback ? upgrade(Pins.LIST) + upgrade(FE8_LIST) + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST)
+        String migrate = rollback ? upgrade(Pins.LIST) + upgrade(FE8_LIST) + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST) + upgrade(FE12_LIST)
                 : upgrade(FE2_LIST) + upgrade(FE3_LIST) + upgrade(FE4_LIST) + upgrade(FE5_LIST)
                 + upgrade(FE6_PREVIEW_LIST) + upgrade(FE6_LIST) + upgrade(FE7_LIST) + upgrade(FE8_LIST)
-                + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST);
+                + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST) + upgrade(FE12_LIST);
         String status = run(ROOT + (rollback ? "" : fresh) + ENTER + IDLE + migrate + owner
                 + "if [ -e .fe-installed ]; then echo '@@INSTALLED'; fi\necho '@@STAGE'",
             "@@STAGE");
@@ -300,10 +301,11 @@ final class Stage implements AutoCloseable {
                 + "|input: power key (down|up)|side key: backlight (on|off))'; }\n"
                 + " { early | hardware | head -n 18; recent | hardware | tail -n 12; } | uniq\n"
                 + " echo 'Wireless and input events in order'\n"
-                + " LC_ALL=C tr -d '\\000' < \"$f\" | LC_ALL=C grep -oE 'ikernel: (FE Wi-Fi: ((connect|probe) failed errno [0-9]+|peer rejected|handoff failed|invalid request|no join requested|join queued|join unavailable|control unavailable)"
+                + " LC_ALL=C tr -d '\\000' < \"$f\" | LC_ALL=C grep -oE 'ikernel: (FE Wi-Fi: ((connect|probe) failed errno [0-9]+|peer rejected|handoff failed|invalid request|no join requested|join queued|guest start (with|without) lease|session retained on guest leave|join unavailable|control unavailable)"
+                + "|wifi: guest leave req=(22|29) bytes=[0-9]+|wifi control: power [01]|net uplink: refusing malformed table208 command"
                 + "|net uplink: (published )?primary=(none|wifi|cellular|wlan[0-9]+|rmnet_data[0-9]+)( nameservers=[0-9]+)?"
-                + "|wifi control: (join done: associated|DHCP acquisition failed|DHCP lease( refused| [0-9]+s)|link down|join failed(: status [0-9]+ code [0-9]+)?|join could not start(: errno [0-9]+)?|join: no result in [0-9]+ s)"
-                + "|bt: (listening|cannot listen|off|bluetoothd opened com[.]apple[.]uart[.]sk[.]bluetooth channel|com[.]apple[.]uart[.](sk[.])?bluetooth connected|guest client connected(; controller ready)?|init ok|HCI open failed|initial HCI Reset failed|controller did not become ready)"
+                + "|wifi control: (join done: associated|DHCP acquisition failed|DHCP lease( refused| [0-9]+s)|leave|supplicant died|link down( [(](reason [0-9]+|no carrier)[)])?|join failed(: status [0-9]+ code [0-9]+)?|join could not start(: errno [0-9]+)?|join: no result in [0-9]+ s)"
+                + "|bt: (listening|cannot listen|off|bluetoothd opened com[.]apple[.]uart[.]sk[.]bluetooth channel|com[.]apple[.]uart[.](sk[.])?bluetooth connected|guest client connected(; controller ready)?|init ok|guest client disconnected|controller left On state|HCI Reset not confirmed|HCI open failed|initial HCI Reset failed|controller did not become ready)"
                 + "|enter_image pid [0-9]+ /usr/sbin/bluetoothd|pid [0-9]+ [(]/usr/sbin/bluetoothd[)] exits, status [0-9]+"
                 + "|input: first (touch frame from /dev/input/event[0-9]+ sent to guest|contact detected on /dev/input/event[0-9]+( via slot query)?)"
                 + "|input: touchscreen reconnected on /dev/input/event[0-9]+|input: released silent touchscreen on wake"

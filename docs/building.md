@@ -1,6 +1,6 @@
 # Building and testing OneiOS
 
-The SM-X520 macOS trial uses a [separate FE 12 build](../fe/FE12.md#build).
+The SM-X520 macOS trial uses a [separate FE 13 build](../fe/FE13.md#build).
 Its controller requires the launcher assets at link time. To try the interface without Android,
 run `node fe/preview.mjs > /tmp/OneMacOS-FE.html` and open that file in a browser.
 

@@ -271,8 +271,12 @@ public final class Preflight extends Activity {
             field.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
             form.addView(field);
         }
+        android.widget.CheckBox keep = new android.widget.CheckBox(this);
+        keep.setText("Keep this connection until Wi-Fi is turned off or another network is selected");
+        keep.setChecked(true);
+        form.addView(keep);
         AlertDialog d = new AlertDialog.Builder(this).setTitle("Wi-Fi for this session")
-            .setMessage("One UI disconnects during takeover. Enter a personal network for one join attempt, or continue offline. FE does not save the password.")
+            .setMessage("Enter a personal network for one join attempt. FE does not save the password. With the box checked, use Wi-Fi Off to disconnect in macOS.")
             .setView(form).setNegativeButton("Cancel", null)
             .setNeutralButton("Start offline", (dlg, i) -> start(Step.BOOT))
             .setPositiveButton("Join and start", null).create();
@@ -298,7 +302,7 @@ public final class Preflight extends Activity {
                 packet[39] = 1;
                 packet[40] = (byte)secret.remaining();
                 secret.get(packet, 41, secret.remaining());
-                packet[105] = 1;
+                packet[105] = (byte)(keep.isChecked() ? 3 : 1);
                 d.dismiss();
                 start(Step.BOOT, packet);
             } finally {
