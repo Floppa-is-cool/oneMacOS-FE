@@ -2,7 +2,16 @@
 
 The [FE controller](../../fe/FE11.md) invokes `fwprep fe-wifi-once` in the protected stage with one fixed-length request on stdin. Its preflight uses `fwprep fe-mac-jobs ROOT` for Spotlight and Bluetooth. Rollback uses `fwprep fe-mac-jobs ROOT --disable-bluetooth` to remove only the matching generated Bluetooth service.
 
-The Bluetooth preparation tests include a guest with only the legacy UART control, covering stock pruning, conditional activation, repeat preparation and rollback. Use the matching iKernel build for the UART transport.
+FE 13 checks the installed macOS `bluetoothd` for an ARM64 executable with code in its text segment.
+FE 12 skipped startup on SM-X520 because it required iOS transport strings in the executable itself.
+The FE job retains the guest's original Mach services and requests one start with a 60-second throttle.
+Custom jobs and an active Bluetooth audio plugin still block the update. iKernel supplies
+`BT_HCI_TRANSPORT=H4:POSIX` at exec when the bridge is available. The read-only
+`fwprep fe-mac-jobs ROOT --bluetooth-status` reports job state. Verify daemon launch, HCI initialization
+and BLE discovery separately on the tablet.
+
+Run `cargo test -p oneios-fwprep macos` here for synthetic thin and universal executables without
+transport identifiers, legacy UART, incompatible or truncated slices, stock pruning, upgrade and rollback.
 
 `oneios-tool build all --profile 24C69 --with-ikernel` (or `--profile 24B156`) runs the complete fetch, kernel,
 guest, helper, runtime-package, SAPD-kit and image flow with shared caches and full available-CPU parallelism.

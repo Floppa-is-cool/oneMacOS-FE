@@ -12,40 +12,33 @@ const LABEL: &str = "com.apple.bluetoothd";
 const KEY: &str = "/System/Library/LaunchDaemons/com.apple.bluetoothd.plist";
 const PROGRAM: &str = "/usr/sbin/bluetoothd";
 
-// The iOS daemon uses these identifiers. Check the installed Mac executable
-// itself, since another architecture in a universal binary can differ. This
-// is a prerequisite, never evidence of a working controller or pairing.
-fn has_transport(data: &[u8]) -> bool {
-    oneios_a64::dsc::macho_slices(data).into_iter().any(|(offset, len)| {
+// A Mac daemon can delegate the transport to a framework. FE 12 skipped
+// startup unless four iOS transport strings all lived in the executable.
+// Check the ARM64 code instead. iKernel's proc::guest_env supplies H4:POSIX
+// only with a live bridge, so the launch job must not hardcode a transport.
+fn has_arm64_executable(data: &[u8]) -> bool {
+    use oneios_a64::dsc::{macho_slices, u32_at, Macho};
+
+    macho_slices(data).into_iter().any(|(offset, len)| {
         let image = &data[offset..offset + len];
-        if !image.starts_with(b"\xcf\xfa\xed\xfe\x0c\0\0\x01") || image.get(12..16) != Some(&2u32.to_le_bytes()) {
+        // Check the inner header too. A fat directory can mislabel a slice.
+        if !oneios_a64::table::is_macho_header_page(image) {
             return false;
         }
-        let mut transport = false;
-        let mut h4 = false;
-        let mut posix = false;
-        let mut uart = false;
-        for word in image.split(|&v| v == 0) {
-            match word {
-                b"BT_HCI_TRANSPORT" => transport = true,
-                b"H4:POSIX" => {
-                    h4 = true;
-                    posix = true;
-                }
-                b"H4" => h4 = true,
-                b"POSIX" => posix = true,
-                b"com.apple.uart.sk.bluetooth"
-                | b"com.apple.uart.bluetooth"
-                | b"/dev/cu.bluetooth"
-                | b"/dev/uart.bluetooth"
-                | b"/dev/bt-hci" => uart = true,
-                _ => continue,
-            }
-            if transport && h4 && posix && uart {
-                return true;
-            }
+        let Ok(cmds) = u32_at(image, 20) else { return false };
+        let Some(header) = image.get(..32usize.saturating_add(cmds as usize)) else { return false };
+        let Ok(macho) = Macho::parse(header) else { return false };
+        let Some(text) = macho.segment("__TEXT") else { return false };
+        if macho.filetype != 2 /* MH_EXECUTE */ || text.fileoff != 0 || text.filesize > len as u64 {
+            return false;
         }
-        false
+        let mut code = macho.instruction_sections();
+        code.any(|section| {
+            section.segment == "__TEXT"
+                && section.size >= 4
+                && section.fileoff as usize >= header.len()
+                && (section.fileoff as u64).checked_add(section.size).is_some_and(|end| end <= text.filesize)
+        })
     })
 }
 
@@ -149,8 +142,8 @@ fn configure(root: &Path, rollback: bool, inspect: bool) -> Result<()> {
         || !exe.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024 * 1024)
     {
         Some("guest daemon missing or unsupported")
-    } else if !has_transport(&read_file(&exe)?) {
-        Some("ARM64 H4 POSIX UART transport not detected")
+    } else if !has_arm64_executable(&read_file(&exe)?) {
+        Some("missing or invalid ARM64 executable")
     } else {
         None
     };
@@ -161,7 +154,7 @@ fn configure(root: &Path, rollback: bool, inspect: bool) -> Result<()> {
             (None, None) => "absent",
             _ => "incomplete",
         };
-        println!("FE Bluetooth job {state} ({})", blocked.unwrap_or("transport checks passed"));
+        println!("FE Bluetooth job {state} ({})", blocked.unwrap_or("ARM64 executable, transport unverified"));
     } else if let Some(reason) = blocked {
         if jobs.remove(KEY).is_some() {
             write_file_atomic_mode(&cache, &marshal_binary(&doc)?, 0o444)?;
@@ -191,10 +184,28 @@ mod tests {
     use std::fs;
 
     fn image() -> Vec<u8> {
-        let mut bytes = vec![0; 32];
+        // ARM64 MH_EXECUTE, one __TEXT segment and a single ret instruction.
+        // No transport identifiers in this executable.
+        let mut bytes = vec![0; 188];
         bytes[..8].copy_from_slice(b"\xcf\xfa\xed\xfe\x0c\0\0\x01");
         bytes[12] = 2;
-        bytes.extend_from_slice(b"BT_HCI_TRANSPORT\0H4\0POSIX\0com.apple.uart.sk.bluetooth\0");
+        bytes[16] = 1;
+        bytes[20] = 152;
+        bytes[32] = 0x19;
+        bytes[36] = 152;
+        bytes[40..46].copy_from_slice(b"__TEXT");
+        bytes[64] = 188;
+        bytes[80] = 188;
+        bytes[88] = 5;
+        bytes[92] = 5;
+        bytes[96] = 1;
+        bytes[104..110].copy_from_slice(b"__text");
+        bytes[120..126].copy_from_slice(b"__TEXT");
+        bytes[136] = 184;
+        bytes[144] = 4;
+        bytes[152] = 184;
+        bytes[168..172].copy_from_slice(&oneios_a64::dsc::SECTION_INSTRUCTIONS.to_le_bytes());
+        bytes[184..].copy_from_slice(&0xd65f03c0u32.to_le_bytes());
         bytes
     }
 
@@ -236,6 +247,7 @@ mod tests {
         assert_eq!(jobs[KEY], unmarshal(&fs::read(&path).unwrap()).unwrap());
         let job = jobs[KEY].as_dictionary().unwrap();
         assert_eq!(job["RunAtLoad"], b(true));
+        assert!(!job.contains_key("EnvironmentVariables"));
         for key in ["KeepAlive", "WatchPaths"] {
             assert!(!job.contains_key(key));
         }
@@ -258,7 +270,6 @@ mod tests {
         let _umask = crate::util::testutil::lock_umask();
         let root = fixture();
         let mut executable = image();
-        executable.truncate(32);
         executable.extend_from_slice(b"BT_HCI_TRANSPORT\0H4:POSIX\0com.apple.uart.bluetooth\0");
         fs::write(root.join(&PROGRAM[1..]), executable).unwrap();
         let path = root.join(&KEY[1..]);
@@ -363,13 +374,38 @@ mod tests {
     }
 
     #[test]
-    fn fe_bluetooth_requires_arm64_h4_and_original_job() {
+    fn fe_bluetooth_starts_universal_mac_daemon_without_ios_strings() {
+        let root = fixture();
+        let path = root.join(&KEY[1..]);
+        let exe = root.join(&PROGRAM[1..]);
+        let mut fat = vec![0; 4096];
+        fat[..4].copy_from_slice(&0xcafebabeu32.to_be_bytes());
+        fat[7] = 1;
+        fat[8..12].copy_from_slice(&0x0100000cu32.to_be_bytes());
+        fat[16..20].copy_from_slice(&4096u32.to_be_bytes());
+        fat[20..24].copy_from_slice(&(image().len() as u32).to_be_bytes());
+        fat.extend_from_slice(&image());
+        fs::write(&exe, &fat).unwrap();
+        update(root.path(), false).unwrap();
+        assert!(path.exists());
+        fat[4096 + 4] = 7; // x86_64 inside a mislabeled ARM64 slice
+        fs::write(&exe, &fat).unwrap();
+        update(root.path(), false).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn fe_bluetooth_requires_arm64_executable_and_original_job() {
         let root = fixture();
         let path = root.join(&KEY[1..]);
         let exe = root.join(&PROGRAM[1..]);
         let mut x86 = image();
         x86[4] = 7;
-        for data in [x86, image()[..55].to_vec(), Vec::new()] {
+        let mut dylib = image();
+        dylib[12] = 6;
+        let mut missing_code = image();
+        missing_code[144] = 0;
+        for data in [x86, dylib, missing_code, image()[..55].to_vec(), image()[..187].to_vec(), Vec::new()] {
             fs::write(&exe, data).unwrap();
             update(root.path(), false).unwrap();
             assert!(!path.exists());

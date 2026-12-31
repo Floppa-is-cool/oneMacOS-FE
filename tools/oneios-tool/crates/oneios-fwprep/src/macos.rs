@@ -1238,8 +1238,8 @@ fn prune_mac_system_library_tree_state(doc: &mut Dictionary) {
 }
 
 /// Moves `BTAudioHALPlugin.driver` out of coreaudiod's HAL scan directory because
-/// generic Mac preparation prunes bluetoothd. FE may later restore the daemon on
-/// demand, but this plugin must stay out to avoid a permanent retrying client.
+/// generic Mac preparation prunes bluetoothd. FE may later restore the daemon
+/// for one boot attempt. Keep the plugin out to avoid a permanent retrying client.
 pub fn disable_mac_bluetooth_audio_plugin(root: &Path) -> Result<()> {
     let src = root.join("System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver");
     match stat(&src) {
