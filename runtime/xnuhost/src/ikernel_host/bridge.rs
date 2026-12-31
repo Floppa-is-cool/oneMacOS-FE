@@ -371,6 +371,11 @@ impl Bridge {
     /// scanout listener (`@oneios-scanout`, bound before the GPU host starts), and the watch on the scratch folder.
     /// Before ikernel and the GPU host start, so their sockets are not missed.
     pub fn start_devices(&self) {
+        let fe_session = if self.paths.scratch == "/data/ikernel-macos-scratch" {
+            super::net_uplink::FeSession::connect()
+        } else {
+            None
+        };
         if !self.paths.mic_dir.is_empty() {
             // Its own helper process: the speaker's never waits on the microphone's reads, nor the other way round.
             let helper = format!("{}/oneios-audio", self.paths.bin);
@@ -474,10 +479,8 @@ impl Bridge {
         let rim = super::touch::Rim::from_mm(self.paths.touch_rim_mm, self.paths.touch_panel_height_mm);
         *self.input.lock().unwrap_or_else(|e| e.into_inner()) =
             Reader::start(self.panel.clone(), on_power_key, boost.clone(), self.paths.touch_wake, rim);
-        if self.paths.scratch == "/data/ikernel-macos-scratch" {
-            if let Some(net) = self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                net.take_fe_join();
-            }
+        if let Some(session) = fe_session {
+            session.finish(self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()).as_ref());
         }
         if self.paths.pen_enabled {
             let kg_pen = boost.clone();

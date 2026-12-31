@@ -5,6 +5,10 @@
 hooks file checked against the pinned plug-in source; **not run in a guest**.
 # GPU: virtio-gpu 3D on the phone's Adreno
 
+## Native macOS compositor
+
+iKernel and its GPU host classify `WindowServer` as a compositor at exec, on QoS workers and when a GPU client connects. This uses the existing normal CFS compositor profile. The native queue priority follows the deadline submission switch. See the [SM-X520 checks](../fe/FE11.md) for timing evidence to collect.
+
 ## Automatic profile graphics
 
 Unlisted phones using an automatic profile take the native iKernel path. The guest's Reims Metal bundle

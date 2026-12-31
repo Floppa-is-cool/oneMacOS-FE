@@ -23,6 +23,8 @@ use crate::util::{
     symlink, write_file, write_file_atomic, write_file_atomic_mode, Result, UmaskGuard,
 };
 
+pub(crate) mod fe_bluetooth;
+
 pub const MAC_DEVICE: &str = "MacBookAir10,1";
 
 pub fn is_mac_tree(dt: &DtNode) -> bool {
@@ -1236,7 +1238,8 @@ fn prune_mac_system_library_tree_state(doc: &mut Dictionary) {
 }
 
 /// Moves `BTAudioHALPlugin.driver` out of coreaudiod's HAL scan directory because
-/// `com.apple.bluetoothd` is pruned on macOS (otherwise the plugin spins retrying bluetoothd).
+/// generic Mac preparation prunes bluetoothd. FE may later restore the daemon on
+/// demand, but this plugin must stay out to avoid a permanent retrying client.
 pub fn disable_mac_bluetooth_audio_plugin(root: &Path) -> Result<()> {
     let src = root.join("System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver");
     match stat(&src) {

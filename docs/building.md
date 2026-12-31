@@ -3058,6 +3058,8 @@ and overlay. The builder uses a read-only OS mount and leaves its launchd cache 
 
 ## 10. Rust tools (`oneios-tool`)
 
+The [SM-X520 packaging notes](../fe/FE11.md) cover the FE controller's `fwprep fe-wifi-once` relay and reversible `fwprep fe-mac-jobs` Bluetooth update. Rebuild both the GPU host and the Android phone tool for this trial.
+
 Use UTF-8 for paths in build environment variables. On startup, `oneios-tool`
 drops variables with invalid UTF-8 names and replaces invalid bytes in values
 with the Unicode replacement character (U+FFFD). Build subprocesses inherit

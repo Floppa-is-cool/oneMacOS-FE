@@ -329,6 +329,13 @@ struct Contact {
     y: Option<i32>,
 }
 
+/// Protocol B state. A lost ABS_MT_SLOT matters even after all the coordinates are restored:
+/// the kernel omits that selector on the next frame if the same slot moves or lifts.
+pub struct MtSnapshot {
+    pub selected: usize,
+    pub slots: [(i32, i32, i32); SLOTS],
+}
+
 /// The touchscreen's state machine: evdev events in, panel-link records out (pure, for the tests).
 pub struct Touch {
     pub ax: Axis,
@@ -340,6 +347,8 @@ pub struct Touch {
     protocol: MtProtocol,
     slots: [Slot; SLOTS],
     pointer_slot: Option<usize>,
+    /// Fresh activity without a tracking edge, possible when opening the device mid-contact.
+    untracked_motion: bool,
     cur: usize,
     dropping: bool,
     /// Protocol A: the contacts of the frame being read, and the one being read now.
@@ -369,6 +378,7 @@ impl Touch {
             protocol: MtProtocol::B,
             slots: [Slot::default(); SLOTS],
             pointer_slot: None,
+            untracked_motion: false,
             cur: 0,
             dropping: false,
             contacts: Vec::with_capacity(SLOTS),
@@ -444,24 +454,35 @@ impl Touch {
         }
     }
 
-    /// One event; at SYN_REPORT the records of the frame (empty when nothing changed). `resync` reads the device's
-    /// slots again after a drop: per slot (tracking id, x, y).
-    pub fn event(&mut self, e: &InputEvent, resync: &mut dyn FnMut() -> Option<[(i32, i32, i32); SLOTS]>) -> &[u8] {
+    /// At SYN_REPORT return the changed records. Query the kernel after a drop or when a direct
+    /// pointer frame has fresh activity but no tracking ID. Never press on startup state alone.
+    pub fn event(&mut self, e: &InputEvent, resync: &mut dyn FnMut() -> Option<MtSnapshot>) -> &[u8] {
         match (e.kind, e.code) {
             (EV_SYN, SYN_DROPPED) => {
                 self.dropping = true;
                 return &[];
             }
             (EV_SYN, SYN_REPORT) => {
-                if self.dropping {
+                let recover = std::mem::take(&mut self.untracked_motion)
+                    && matches!(self.mode, TouchWireMode::TouchMouse { .. })
+                    && self.protocol == MtProtocol::B
+                    && self.pointer_slot.is_none()
+                    && self.slots.iter().all(|s| s.id < 0);
+                if self.dropping || recover {
                     self.dropping = false;
                     if self.protocol == MtProtocol::A {
                         // The frame cut by the drop is incomplete; the next one lists every contact again.
                         self.contacts.clear();
                         self.contact = Contact::default();
                     } else if let Some(state) = resync() {
-                        for (s, (id, x, y)) in self.slots.iter_mut().zip(state) {
+                        self.cur = state.selected.min(SLOTS - 1);
+                        for (s, (id, x, y)) in self.slots.iter_mut().zip(state.slots) {
                             (s.id, s.x, s.y) = (id, x, y);
+                        }
+                    } else if matches!(self.mode, TouchWireMode::TouchMouse { .. }) {
+                        // A failed snapshot after a drop cannot safely continue an old drag.
+                        for s in &mut self.slots {
+                            s.id = -1;
                         }
                     }
                 } else {
@@ -472,12 +493,13 @@ impl Touch {
             }
             _ if self.dropping => {}
             (EV_KEY, BTN_TOUCH)
-                if e.value == 0
-                    && matches!(self.mode, TouchWireMode::TouchMouse { .. })
-                    && self.protocol == MtProtocol::B =>
+                if matches!(self.mode, TouchWireMode::TouchMouse { .. }) && self.protocol == MtProtocol::B =>
             {
-                for slot in &mut self.slots {
-                    slot.id = -1;
+                self.untracked_motion = e.value == 1;
+                if e.value == 0 {
+                    for slot in &mut self.slots {
+                        slot.id = -1;
+                    }
                 }
             }
             (EV_SYN, SYN_MT_REPORT) if self.protocol == MtProtocol::A => {
@@ -491,9 +513,19 @@ impl Touch {
             (EV_ABS, ABS_MT_POSITION_X) if self.protocol == MtProtocol::A => self.contact.x = Some(e.value),
             (EV_ABS, ABS_MT_POSITION_Y) if self.protocol == MtProtocol::A => self.contact.y = Some(e.value),
             (EV_ABS, ABS_MT_SLOT) => self.cur = (e.value.max(0) as usize).min(SLOTS - 1),
-            (EV_ABS, ABS_MT_TRACKING_ID) => self.slots[self.cur].id = e.value,
-            (EV_ABS, ABS_MT_POSITION_X) => self.slots[self.cur].x = e.value,
-            (EV_ABS, ABS_MT_POSITION_Y) => self.slots[self.cur].y = e.value,
+            (EV_ABS, ABS_MT_TRACKING_ID) => {
+                self.slots[self.cur].id = e.value;
+                self.untracked_motion = false;
+            }
+            (EV_ABS, ABS_MT_POSITION_X | ABS_MT_POSITION_Y) => {
+                let s = &mut self.slots[self.cur];
+                self.untracked_motion |= s.id < 0;
+                if e.code == ABS_MT_POSITION_X {
+                    s.x = e.value;
+                } else {
+                    s.y = e.value;
+                }
+            }
             _ => {}
         }
         &[]
@@ -621,7 +653,7 @@ impl AodTaps {
         touch: &mut Touch,
         e: &InputEvent,
         eligible: bool,
-        resync: &mut dyn FnMut() -> Option<[(i32, i32, i32); SLOTS]>,
+        resync: &mut dyn FnMut() -> Option<MtSnapshot>,
         send: impl FnOnce(&[u8]) -> bool,
     ) -> bool {
         if (e.kind, e.code) == (EV_SYN, SYN_REPORT) {
@@ -837,16 +869,17 @@ struct Device {
     native_wake: bool,
 }
 
-fn resync(fd: RawFd) -> Option<[(i32, i32, i32); SLOTS]> {
+fn resync(fd: RawFd) -> Option<MtSnapshot> {
     let ids = evdev::mt_slots(fd, ABS_MT_TRACKING_ID)?;
     let xs = evdev::mt_slots(fd, ABS_MT_POSITION_X)?;
     let ys = evdev::mt_slots(fd, ABS_MT_POSITION_Y)?;
     let mut out = [(-1, 0, 0); SLOTS];
-    let count = evdev::abs(fd, ABS_MT_SLOT)?.maximum.saturating_add(1).clamp(0, SLOTS as i32) as usize;
+    let axis = evdev::abs(fd, ABS_MT_SLOT)?;
+    let count = axis.maximum.saturating_add(1).clamp(0, SLOTS as i32) as usize;
     for i in 0..count {
         out[i] = (ids[i], xs[i], ys[i]);
     }
-    Some(out)
+    Some(MtSnapshot { selected: axis.value.clamp(0, SLOTS as i32 - 1) as usize, slots: out })
 }
 
 /// Maximum `/dev/input/event0..63` nodes scanned (matching `treble_input.rs`).
@@ -1047,11 +1080,13 @@ fn open_devices(policy: WakePolicy, rim: Option<Rim>) -> Vec<Device> {
             let mut t = Touch::with_mode(ax, ay, rim, wire_mode).with_protocol(dev.protocol).following_live();
             if dev.protocol == MtProtocol::B && matches!(wire_mode, TouchWireMode::TouchMouse { .. }) {
                 // Linux omits a slot selection and coordinates that have not changed since Android.
-                t.cur = evdev::abs(raw, ABS_MT_SLOT).map_or(0, |a| a.value.clamp(0, SLOTS as i32 - 1) as usize);
                 if let Some(current) = resync(raw) {
-                    for (s, (_, x, y)) in t.slots.iter_mut().zip(current) {
+                    t.cur = current.selected;
+                    for (s, (_, x, y)) in t.slots.iter_mut().zip(current.slots) {
                         (s.x, s.y) = (x, y);
                     }
+                } else if let Some(axis) = evdev::abs(raw, ABS_MT_SLOT) {
+                    t.cur = axis.value.clamp(0, SLOTS as i32 - 1) as usize;
                 }
             }
             Some(t)
@@ -1408,7 +1443,12 @@ fn read_main(
                     let raw_tap = e.kind != EV_KEY;
                     if raw_tap {
                         let Some(t) = d.touch.as_mut() else { continue };
-                        if first_contact && e.kind == EV_ABS && e.code == ABS_MT_TRACKING_ID && e.value >= 0 {
+                        if first_contact
+                            && !t.dropping
+                            && e.kind == EV_ABS
+                            && e.code == ABS_MT_TRACKING_ID
+                            && e.value >= 0
+                        {
                             first_contact = false;
                             logi!("ikernel: input: first contact detected on {}", d.path);
                         }
@@ -1418,7 +1458,15 @@ fn read_main(
                         }
                         let mode = power(&panel);
                         let eligible = policy.raw_taps(d.native_wake, mode);
-                        let double = taps.forward(t, e, eligible, &mut || resync(raw), |frame| {
+                        let mut snapshot = || {
+                            let state = resync(raw)?;
+                            if first_contact && state.slots.iter().any(|&(id, _, _)| id >= 0) {
+                                first_contact = false;
+                                logi!("ikernel: input: first contact detected on {} via slot query", d.path);
+                            }
+                            Some(state)
+                        };
+                        let double = taps.forward(t, e, eligible, &mut snapshot, |frame| {
                             let sent = panel.send(frame);
                             if sent && first_touch {
                                 first_touch = false;
@@ -1515,7 +1563,7 @@ pub(crate) mod tests {
         let _g = wire_mode_lock();
         let mut none = || None;
         let axis = Axis { min: 0, max: 1000 };
-        let down = |t: &mut Touch, none: &mut dyn FnMut() -> Option<[(i32, i32, i32); SLOTS]>| {
+        let down = |t: &mut Touch, none: &mut dyn FnMut() -> Option<MtSnapshot>| {
             t.event(&ev(EV_ABS, ABS_MT_SLOT, 0), none);
             t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 1), none);
             t.event(&ev(EV_ABS, ABS_MT_POSITION_X, 250), none);
@@ -1666,7 +1714,7 @@ pub(crate) mod tests {
         t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none);
         t.event(&ev(EV_SYN, SYN_DROPPED, 0), &mut none);
         t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 9), &mut none); // dropped
-        let mut lifted = || Some([(-1, 0, 0); SLOTS]);
+        let mut lifted = || Some(MtSnapshot { selected: 0, slots: [(-1, 0, 0); SLOTS] });
         let r = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut lifted));
         assert_eq!(r.len(), 2);
         assert_eq!(r[1], wire::ClientMsg::Touch { finger: 0, phase: Phase::Up as u32, x: 0.0, y: 0.0 });
@@ -2138,6 +2186,66 @@ pub(crate) mod tests {
         key.press(1, KEY_POWER, 1, 0);
         key.press(2, KEY_VOLUMEDOWN, 1, 100);
         assert!(!key.press(1, KEY_POWER, 0, 500));
+    }
+
+    #[test]
+    fn x520_mid_contact_open_recovers_only_a_live_slot_and_follows_the_drag() {
+        let axis = Axis { min: 0, max: 1000 };
+        let mut t = Touch::with_mode(axis, axis, None, TouchWireMode::TouchMouse { rotate_deg: 90 });
+        let mut unexpected = || -> Option<MtSnapshot> { panic!("ordinary frames must not query evdev") };
+        let report = ev(EV_SYN, SYN_REPORT, 0);
+        assert!(t.event(&report, &mut unexpected).is_empty());
+
+        // Android saw the down edge. Linux only delivers a changed axis to the new reader.
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_X, 250), &mut unexpected);
+        let mut slots = [(-1, 0, 0); SLOTS];
+        slots[4] = (0, 250, 500);
+        let down = records(t.event(&report, &mut || Some(MtSnapshot { selected: 4, slots })));
+        assert_eq!(down[1], wire::ClientMsg::Pointer { buttons: 1, absolute: true, x: 0.5, y: 0.25 });
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 750), &mut unexpected);
+        let drag = records(t.event(&report, &mut unexpected));
+        assert_eq!(drag[1], wire::ClientMsg::Pointer { buttons: 1, absolute: true, x: 0.25, y: 0.25 });
+        t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, -1), &mut unexpected);
+        let up = records(t.event(&report, &mut unexpected));
+        assert_eq!(up[1], wire::ClientMsg::Pointer { buttons: 0, absolute: true, x: 0.25, y: 0.25 });
+    }
+
+    #[test]
+    fn x520_btn_touch_requires_a_real_id_and_normal_down_skips_snapshot() {
+        let axis = Axis { min: 0, max: 1000 };
+        let mut t = Touch::with_mode(axis, axis, None, TouchWireMode::TouchMouse { rotate_deg: 90 });
+        let mut unexpected = || -> Option<MtSnapshot> { panic!("ordinary frames must not query evdev") };
+        let report = ev(EV_SYN, SYN_REPORT, 0);
+        let btn = |value| ev(EV_KEY, BTN_TOUCH, value);
+        let slots = [(-1, 0, 0); SLOTS];
+        t.event(&btn(1), &mut unexpected);
+        assert!(t.event(&report, &mut || Some(MtSnapshot { selected: 0, slots })).is_empty());
+        t.event(&btn(0), &mut unexpected);
+        assert!(t.event(&report, &mut unexpected).is_empty());
+        t.event(&btn(1), &mut unexpected);
+        t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 9), &mut unexpected);
+        assert!(!t.event(&report, &mut unexpected).is_empty());
+    }
+
+    #[test]
+    fn x520_drop_restores_selected_slot_and_failed_snapshot_ends_drag() {
+        let axis = Axis { min: 0, max: 1000 };
+        let mut t = Touch::with_mode(axis, axis, None, TouchWireMode::TouchMouse { rotate_deg: 90 });
+        let mut none = || None;
+        let report = ev(EV_SYN, SYN_REPORT, 0);
+        let dropped = ev(EV_SYN, SYN_DROPPED, 0);
+        let mut slots = [(-1, 0, 0); SLOTS];
+        slots[3] = (42, 500, 250);
+        t.event(&dropped, &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_SLOT, 1), &mut none);
+        assert!(!t.event(&report, &mut || Some(MtSnapshot { selected: 3, slots })).is_empty());
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 500), &mut none);
+        let drag = records(t.event(&report, &mut none));
+        assert_eq!(drag[1], wire::ClientMsg::Pointer { buttons: 1, absolute: true, x: 0.5, y: 0.5 });
+        t.event(&dropped, &mut none);
+        let up = records(t.event(&report, &mut none));
+        assert_eq!(up[1], wire::ClientMsg::Pointer { buttons: 0, absolute: true, x: 0.5, y: 0.5 });
+        assert!(t.event(&report, &mut none).is_empty());
     }
 
     #[test]

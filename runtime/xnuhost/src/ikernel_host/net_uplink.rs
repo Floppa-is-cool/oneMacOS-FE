@@ -303,14 +303,20 @@ impl UplinkStart {
     }
 }
 
-impl NetUplink {
-    // The tablet app holds one user-supplied request in a root-only process
-    // while Android stops. No saved Android networks, files or command-line keys.
-    pub(super) fn take_fe_join(&self) {
-        use std::io::Read;
-        use std::os::unix::net::UnixStream;
+// Claim the one-shot socket before opening any slow HALs. The relay holds
+// the touchscreen until this stream closes after Reader::start.
+pub(super) struct FeSession(std::os::unix::net::UnixStream);
+
+impl FeSession {
+    pub(super) fn connect() -> Option<Self> {
         const ENDPOINT: &str = "/data/.fe-wifi-once";
-        let Ok(mut stream) = UnixStream::connect(ENDPOINT) else { return };
+        let stream = match std::os::unix::net::UnixStream::connect(ENDPOINT) {
+            Ok(stream) => stream,
+            Err(e) => {
+                loge!("ikernel: FE Wi-Fi: connect failed errno {}", e.raw_os_error().unwrap_or(0));
+                return None;
+            }
+        };
         let mut cred = libc::ucred { pid: 0, uid: !0, gid: !0 };
         let mut len = std::mem::size_of_val(&cred) as libc::socklen_t;
         // SAFETY: ucred and length are valid for the connected socket.
@@ -323,30 +329,55 @@ impl NetUplink {
                 &mut len,
             )
         };
-        if rc != 0 || cred.uid != 0 {
-            return;
+        if rc != 0 || len as usize != std::mem::size_of_val(&cred) || cred.uid != 0 {
+            loge!("ikernel: FE Wi-Fi: peer rejected");
+            return None;
         }
         let _ = std::fs::remove_file(ENDPOINT);
+        Some(Self(stream))
+    }
+
+    pub(super) fn finish(self, net: Option<&NetUplink>) {
+        let ctl = net.and_then(|n| n.control.as_ref()).map(|c| c.ctl.as_ref());
+        let result = self.receive(ctl);
+        logi!("ikernel: FE Wi-Fi: {}", result);
+    }
+
+    fn receive(mut self, ctl: Option<&Ctl>) -> &'static str {
+        use std::io::Read;
         let mut packet = [0u8; CTL_JOIN_LEN];
-        let result = if stream.set_read_timeout(Some(Duration::from_secs(2))).is_err()
-            || stream.read_exact(&mut packet).is_err()
+        let result = if self.0.set_read_timeout(Some(Duration::from_secs(2))).is_err()
+            || self.0.read_exact(&mut packet).is_err()
         {
             "handoff failed"
-        } else if packet[0] == 0 {
+        } else if packet == [0; CTL_JOIN_LEN] {
             "no join requested"
-        } else if packet[39] == KEY_PASSPHRASE
-            && matches!(self.control.as_ref().and_then(|c| c.ctl.request(-1, CTL_OP_JOIN, &packet)), Some((0, _)))
-        {
-            "join queued"
+        } else if !(1..=32).contains(&packet[0]) || packet[39] != KEY_PASSPHRASE || !(8..=63).contains(&packet[40]) {
+            "invalid request"
+        } else if let Some(ctl) = ctl {
+            // The launcher joins before airportd's first scan. Without RSN
+            // elements, even an SAE-only AP would be attempted as WPA2.
+            // Both commands go to the same FIFO worker. Do not send the key
+            // in the scan payload or block startup waiting for the radio.
+            if matches!(ctl.request(-1, CTL_OP_SCAN, &packet[..33]), Some((0, _)))
+                && matches!(ctl.request(-1, CTL_OP_JOIN, &packet), Some((0, _)))
+            {
+                "join queued"
+            } else {
+                "join unavailable"
+            }
         } else {
-            "join unavailable"
+            "control unavailable"
         };
         for b in &mut packet {
             // SAFETY: the stack packet is exclusively ours.
             unsafe { std::ptr::write_volatile(b, 0) };
         }
-        logi!("ikernel: FE Wi-Fi: {}", result);
+        result
     }
+}
+
+impl NetUplink {
     /// Starts the takeover uplink manager using the discovered primary Wi-Fi STA interface (falling back to `"wlan0"`),
     /// writing `<scratch>/resolv.conf` and `<scratch>/uplink.state` (and `<root_parent>/network-v4` when
     /// `root_parent` is given).
@@ -6992,6 +7023,55 @@ unreachable default dev lo table 254 metric 4278198272\n";
             assert_eq!(ctl.request(-1, reset, &request).unwrap().0, 0);
             assert_eq!(get(), (0, vec![0; 10]));
         }
+    }
+
+    #[test]
+    fn fe_handoff_scans_before_one_join_and_offline_never_touches_radio() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        let ctl = Arc::new(Ctl::new(LiveWifi::from_link(true, None, false, None, *b"IN")));
+        let transfer = |packet: &[u8]| {
+            let (mut relay, host) = UnixStream::pair().unwrap();
+            relay.write_all(packet).unwrap();
+            drop(relay);
+            FeSession(host).receive(Some(&ctl))
+        };
+        assert_eq!(transfer(&[0; CTL_JOIN_LEN]), "no join requested");
+        assert_eq!(transfer(&[0; 9]), "handoff failed");
+        assert_eq!(transfer(&jreq(b"Home", KEY_PASSPHRASE, b"short", true).encode()), "invalid request");
+        assert!(ctl.queue.lock().unwrap().is_empty());
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = SupSink::new();
+        sink.forward_to(&ctl);
+        let mut worker = Worker {
+            ctl: ctl.clone(),
+            radio: Box::new(FakeRadio {
+                log: log.clone(),
+                sink,
+                scan: dual_band(Instant::now()).list,
+                selection: 0,
+                address_ready: None,
+            }),
+            pending: None,
+            reuse_done_at: None,
+            next_sample: None,
+            signal_sent: None,
+        };
+        let packet = jreq(b"Home", KEY_PASSPHRASE, b"test-only", true).encode();
+        assert_eq!(transfer(&packet), "join queued");
+        let next = || ctl.queue.lock().unwrap().pop_front().unwrap();
+        worker.handle(next()); // directed scan
+        worker.handle(next()); // one join
+        worker.handle(next()); // supplicant callback and lease
+        assert!(ctl.queue.lock().unwrap().is_empty());
+        assert_eq!(*log.lock().unwrap(), ["scan 4", "join Home key=9 ies=true", "configure len=4"]);
+        let live = ctl.live_snapshot();
+        assert_eq!(live.link, LINK_UP);
+        assert_eq!(live.assoc_result, ASSOC_OK);
+        assert_eq!(live.ipv4, Some((Ipv4Addr::new(192, 168, 7, 20), 24)));
+        assert_eq!(live.gateway, Some(Ipv4Addr::new(192, 168, 7, 1)));
+        assert_eq!(live.dns, vec![Ipv4Addr::new(192, 168, 7, 1)]);
     }
 
     #[test]

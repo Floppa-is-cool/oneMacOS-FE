@@ -61,12 +61,16 @@ pub fn dispatch(args: &[String]) -> Result<()> {
         "decrypt" => image::decrypt_cmd(rest),
         "job" => launchd::job_cmd(rest),
         "fe-wifi-once" if rest.is_empty() => fe_session::serve(),
-        "fe-mac-jobs" if rest.len() == 1 => {
+        "fe-mac-jobs" if rest.len() == 1 || (rest.len() == 2 && rest[1] == "--disable-bluetooth") => {
             let root = std::path::Path::new(&rest[0]);
-            if !launchd::is_mac(root) {
+            if root.is_symlink() || !launchd::is_mac(root) {
                 return Err(Error::Usage);
             }
-            macos::fe_update_mdwrite(root)
+            let rollback = rest.len() == 2;
+            if !rollback {
+                macos::fe_update_mdwrite(root)?;
+            }
+            macos::fe_bluetooth::update(root, rollback)
         }
         "locale" => locale::locale_cmd(rest),
         "wifi" => wifi::wifi_cmd(rest),

@@ -1,5 +1,7 @@
 # The booter: xnuhost and the loader
 
+On the [SM-X520 trial](../fe/FE11.md), xnuhost connects to the root handoff socket under the stage mounted at `/data` before HAL initialization. It consumes the request and closes the socket after opening the native input reader, including for offline sessions.
+
 See [frame handoff](idroid-frame-handoff.md) for how xnuhost wakes the DRM copy worker only on new mailbox work, keeps separate damage regions, and publishes grouped fence completions.
 
 For native iKernel sessions, the UI boost scan skips reading a thread name when policy, process and nice value already determine its tier. Thermal backoff matches previously capped threads by TID in a hash table. Both changes preserve the eligibility rules, temperature thresholds, caps and restoration checks.

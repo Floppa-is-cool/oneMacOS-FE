@@ -665,7 +665,7 @@ fn exe_basename(path: &[u8]) -> &[u8] {
 
 /// Whether `path` is the display compositor (`backboardd` / `WindowServer`) whose render and swap
 /// threads carry `compositor = true` in `gpulink::kFrameThread`.
-fn is_compositor_process(path: &[u8]) -> bool {
+pub(crate) fn is_compositor_process(path: &[u8]) -> bool {
     matches!(exe_basename(path), b"backboardd" | b"WindowServer")
 }
 

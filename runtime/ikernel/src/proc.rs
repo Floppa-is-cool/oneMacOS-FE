@@ -1613,11 +1613,11 @@ pub fn dyld_info_of_pid(pid: i32) -> Option<(u64, u64)> {
 }
 
 /// Normal-CFS scheduling tier applied at `exec_image` (strictly `SCHED_OTHER`, never realtime) so CoreAnimation
-/// compositing (`backboardd`), SpringBoard UI/Liquid Glass/Control Center, and foreground apps execute on Big/Prime
+/// compositing (`backboardd` or `WindowServer`), SpringBoard UI, and foreground apps execute on Big/Prime
 /// cores instead of stalling on LITTLE cores while background `.appex` extensions stay at normal priority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UiSchedTier {
-    /// `backboardd` and `SpringBoard`: `nice -8`, `uclamp.min = 768` (75% utilization clamp -> Big/Prime cores).
+    /// Compositor and `SpringBoard`: `nice -8`, `uclamp.min = 768` (75% utilization clamp -> Big/Prime cores).
     CompositorOrShell,
     /// Foreground apps under `/Applications/` or `/var/containers/Bundle/Application/` (excluding `.appex` extensions):
     /// `nice -4`, `uclamp.min = 512`.
@@ -1653,7 +1653,7 @@ fn classify_ui_sched_tier(path: &[u8]) -> UiSchedTier {
         Some(slash) => &path[slash + 1..],
         None => path,
     };
-    if base == b"backboardd" || base == b"SpringBoard" {
+    if gpu::is_compositor_process(base) || base == b"SpringBoard" {
         return UiSchedTier::CompositorOrShell;
     }
     if find(base, b"PosterExtension").is_some() || base == b"PosterBoard" {
@@ -6934,6 +6934,19 @@ pub(crate) mod tests {
         }
         g_nguest_env.store(0, Ordering::Relaxed);
         g_panel_env.store(null_mut(), Ordering::Relaxed);
+    }
+
+    #[test]
+    fn window_server_uses_the_same_compositor_tier_at_exec_and_on_workers() {
+        let path = b"/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer";
+        let exec = classify_ui_sched_tier(path);
+        let worker = threads::classify_process_sched_tier(path);
+        assert_eq!(exec, UiSchedTier::CompositorOrShell);
+        assert_eq!(worker, threads::ProcessSchedTier::CompositorOrShell);
+        assert_eq!(worker.baseline_nice(), exec.nice());
+        assert_eq!(threads::nice_for_qos(worker, 6, false), -8); // user interactive
+        assert!(threads::nice_for_qos(worker, 2, false) > 0); // background
+        assert_eq!(classify_ui_sched_tier(b"/usr/libexec/WindowServerAux"), UiSchedTier::Default);
     }
 
     #[test]

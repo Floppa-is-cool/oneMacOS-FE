@@ -1,5 +1,7 @@
 # iOS 27 userland for OneiOS
 
+For the [FE macOS trial](../fe/FE11.md), preflight can restore the original Bluetooth Mach services on demand when the guest daemon advertises H4/POSIX transport and the retrying audio plugin is absent. Generic Mac pruning still disables the daemon.
+
 ## Install user apps
 
 The UIKit [OneiOS app](../userland/OneiOSApp/README.md) and the signed iDroid installer

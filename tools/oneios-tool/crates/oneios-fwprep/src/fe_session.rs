@@ -28,13 +28,15 @@ fn relay() -> io::Result<()> {
     let listener = UnixListener::bind(".fe-wifi-once")?;
     let _digitizer = hold_touch();
     let mut packet = [0u8; 106];
-    let result = (|| {
+    let result: io::Result<_> = (|| {
         io::stdin().read_exact(&mut packet)?;
         println!("@@JOIN-READY {}", if _digitizer.is_some() { "touch held" } else { "touch unavailable" });
         io::stdout().flush()?;
         let mut poll = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // The switch repeats the GPU and integrity gates before it stops Android.
+        // Leave headroom for those checks while still bounding an abandoned request.
         // SAFETY: one valid descriptor, owned here for the entire call.
-        if unsafe { libc::poll(&mut poll, 1, 60000) } != 1 {
+        if unsafe { libc::poll(&mut poll, 1, 120_000) } != 1 {
             return Err(io::ErrorKind::TimedOut.into());
         }
         listener.set_nonblocking(true)?;
@@ -51,15 +53,20 @@ fn relay() -> io::Result<()> {
                 &mut len,
             )
         };
-        if rc != 0 || peer.uid != 0 {
+        if rc != 0 || len as usize != std::mem::size_of_val(&peer) || peer.uid != 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         client.set_write_timeout(Some(Duration::from_secs(2)))?;
-        client.write_all(&packet)
+        client.write_all(&packet)?;
+        Ok(client)
     })();
     for b in &mut packet {
         // SAFETY: the entire packet is still exclusively held by this helper.
         unsafe { std::ptr::write_volatile(b, 0) };
     }
-    result
+    let mut client = result?;
+    // The host connects before HAL setup, then closes after the native reader
+    // opens. Keep only the passive device handle, never the key, during setup.
+    client.set_read_timeout(Some(Duration::from_secs(60)))?;
+    client.read(&mut [0]).map(|_| ())
 }

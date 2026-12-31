@@ -7243,4 +7243,4 @@ Samsung bridges and Treble haptics. Both profiles require iKernel and hardware M
 
 ## SM-X520 Wi-Fi experiment
 
-The [FE profile](../fe/README.md) matches SM-X520, gts10fewifi and Exynos 1580 together. Treble display discovery keeps SGPU separate from Exynos DSI. Live presentation, input, wireless, audio, thermal behavior and recovery remain unverified.
+The [FE profile](../fe/README.md) matches SM-X520, gts10fewifi and Exynos 1580 together. Treble display discovery keeps SGPU separate from Exynos DSI. The direct mouse reader can query protocol B slots on fresh motion without a tracking ID. A failed resync after dropped events releases a stale drag. Neither digitizer needs an exclusive grab or a power write. See [FE 11 verification](../fe/FE11.md) for Wi-Fi, Bluetooth and input tests.

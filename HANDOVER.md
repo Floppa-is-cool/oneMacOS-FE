@@ -1,5 +1,9 @@
 # OneMacOS-FE handover
 
+## FE 11 development
+
+Start with the [changes, build inputs and test plan](fe/FE11.md). The candidate is based on the FE 10 tag. The observations below describe the last tablet run. No SM-X520 boot has verified the changes yet.
+
 ## FE 10 tablet result
 
 [Read the FE 10 investigation](fe/FE10-RESEARCH.md) for the shared Wi-Fi and touch helper, Samsung touchscreen power, WPA3 selection, Xclipse performance and Bluetooth startup.

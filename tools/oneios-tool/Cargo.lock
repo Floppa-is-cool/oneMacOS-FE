@@ -1390,6 +1390,7 @@ dependencies = [
  "lzma-rs",
  "lzvn-core",
  "memmap2",
+ "oneios-a64",
  "oneios-common",
  "oneios-image",
  "plist",

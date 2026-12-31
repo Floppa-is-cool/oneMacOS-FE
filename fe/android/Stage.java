@@ -22,6 +22,7 @@ final class Stage implements AutoCloseable {
     private static final String FE7_LIST = "7bfbe4cf405ef28331f50585fb13e43bec582e9b1e0ad1fa24fa66762743438d";
     private static final String FE8_LIST = "cd9a789a72de17af68370b071002280ad3323c668fd21f627ca8f2abecb2e8a1";
     private static final String FE9_LIST = "d1853cafbb7c7625fbbb749795eaab620917184236a48054cf66dfe991687f9d";
+    private static final String FE10_LIST = "af7773cd1f2a230da716ddab287c6e7533366c6b7b9b2e01b259cbce8f241460";
     private static final String ROOT =
         "set -eu\numask 077\n[ \"$(id -u)\" = 0 ] || { echo 'Temporary root required'; exit 2; }\n"
         + "[ \"$(getprop ro.product.model):$(getprop ro.product.device)\" = SM-X520:gts10fewifi ] || exit 2\n"
@@ -51,7 +52,7 @@ final class Stage implements AutoCloseable {
     Stage(String apk, boolean rollback, Consumer<String> report) throws IOException {
         this.rollback = rollback;
         list = rollback ? FE7_LIST : Pins.LIST;
-        version = rollback ? "0.1.125-fe7" : "0.1.125-fe10";
+        version = rollback ? "0.1.125-fe7" : "0.1.125-fe11";
         owner = "[ ! -L .fe-owner ] && [ \"$(cat .fe-owner)\" = " + list
             + " ] || { echo 'Existing OneiOS stage left untouched'; exit 2; }\n";
         this.report = report;
@@ -68,10 +69,11 @@ final class Stage implements AutoCloseable {
         zip.close();
     }
     private ZipEntry entry(String path) throws IOException {
-        // Only these six entries differ. Never fall back to FE 10 for a missing rollback file.
+        // Never fall back to a trial binary for a missing rollback file.
         boolean old = rollback && (path.equals("runtime.sha256") || path.equals("runtime/runtime.json")
             || path.equals("runtime/bin/xnuhost") || path.equals("runtime/bin/oneios-tool")
-            || path.equals("runtime/bin/ikernel") || path.equals("runtime/NOTICE"));
+            || path.equals("runtime/bin/ikernel") || path.equals("runtime/bin/ikernel-gpuhost")
+            || path.equals("runtime/NOTICE"));
         ZipEntry e = zip.getEntry((old ? "assets/fe7/" : "assets/fe/") + path);
         if (e == null || e.isDirectory() || e.getSize() < 0)
             throw new IOException("Missing asset " + path);
@@ -146,6 +148,11 @@ final class Stage implements AutoCloseable {
     // The existing installer replaces runtime/ only. Never remove the guest or scratch directory.
     private String upgrade(String priorList) {
         if (priorList.equals(list)) return "";
+        String undoBluetooth = rollback && priorList.equals(Pins.LIST)
+            ? "[ ! -L runtime/bin ] && [ ! -L runtime/bin/oneios-tool ] && [ ! -L ikernel-macos-root ] || exit 2\n"
+                + "if [ -f ikernel-macos-root/sbin/launchd ]; then\n"
+                + " ./runtime/bin/oneios-tool fwprep fe-mac-jobs ikernel-macos-root --disable-bluetooth\nfi\n"
+            : "";
         return "if [ -f .fe-owner ] && [ ! -L .fe-owner ] && [ \"$(cat .fe-owner)\" = " + priorList
             + " ]; then\n"
             + ("if pidof oneios-tool >/dev/null; then echo 'Finish preparation before updating'; exit 2; "
@@ -154,7 +161,7 @@ final class Stage implements AutoCloseable {
             + "[ ! -L runtime ] && [ ! -L config/xnuhost.conf ] && [ ! -L .fe-installed ] || exit 2\n"
             + ("(cd runtime && sha256sum -c ../runtime.sha256)\ncmp config/xnuhost.conf "
                + "runtime/lib/x520.conf\n")
-            + "echo 'Updating FE runtime'\n[ ! -L .fe-owner.next ]\necho " + list
+            + undoBluetooth + "echo 'Updating FE runtime'\n[ ! -L .fe-owner.next ]\necho " + list
             + " > .fe-owner.next\n"
             + "if [ -f .fe-installed ]; then mv -f .fe-installed .fe-previous; fi\n"
             + "mv -f .fe-owner.next .fe-owner\nfi\n";
@@ -163,9 +170,10 @@ final class Stage implements AutoCloseable {
         String fresh = "if [ ! -e \"$s\" ] && [ ! -L \"$s\" ]; then\n"
                 + " if pidof xnuhost ikernel >/dev/null; then exit 2; fi\n"
                 + " mkdir -m 700 \"$s\"\n" + ENTER + " echo " + list + " > .fe-owner\nfi\n";
-        String migrate = rollback ? upgrade(Pins.LIST) + upgrade(FE8_LIST) + upgrade(FE9_LIST)
+        String migrate = rollback ? upgrade(Pins.LIST) + upgrade(FE8_LIST) + upgrade(FE9_LIST) + upgrade(FE10_LIST)
                 : upgrade(FE2_LIST) + upgrade(FE3_LIST) + upgrade(FE4_LIST) + upgrade(FE5_LIST)
-                + upgrade(FE6_PREVIEW_LIST) + upgrade(FE6_LIST) + upgrade(FE7_LIST) + upgrade(FE8_LIST) + upgrade(FE9_LIST);
+                + upgrade(FE6_PREVIEW_LIST) + upgrade(FE6_LIST) + upgrade(FE7_LIST) + upgrade(FE8_LIST)
+                + upgrade(FE9_LIST) + upgrade(FE10_LIST);
         String status = run(ROOT + (rollback ? "" : fresh) + ENTER + IDLE + migrate + owner
                 + "if [ -e .fe-installed ]; then echo '@@INSTALLED'; fi\necho '@@STAGE'",
             "@@STAGE");
@@ -224,6 +232,10 @@ final class Stage implements AutoCloseable {
         // The helper holds the touchscreen open until the native reader starts.
         // Its only credential input is stdin. The socket holds no data on disk.
         String serve = checked + "if [ -S .fe-wifi-once ] && [ ! -L .fe-wifi-once ]; then unlink .fe-wifi-once; fi\n"
+            // Like the switch shell, keep this bounded Android-side helper outside the app's
+            // process group during shutdown. The host and guest retain their session limits.
+            + "trap '' HUP\n"
+            + "if [ -w /sys/fs/cgroup/cgroup.procs ]; then echo $$ > /sys/fs/cgroup/cgroup.procs || echo 'Cannot isolate session helper'; fi\n"
             + "exec ./runtime/bin/oneios-tool fwprep fe-wifi-once\n";
         Process relay = new ProcessBuilder("su", "-c", serve).redirectErrorStream(true).start();
         try {
@@ -252,7 +264,7 @@ final class Stage implements AutoCloseable {
         // in read-only mode. Only bounded hex values go to stdin, never to the shell.
         run(paired + IDLE + "[ ! -L runtime ] && [ ! -L runtime/bin ] || exit 2\n"
                 + verify("runtime/bin/oneios-tool", Objects.requireNonNull(files.get("bin/oneios-tool")))
-                + "[ ! -L session ] || exit 2\nfor f in switch.log session/xnuhost.log return.log; do\n"
+                + "[ ! -L session ] || exit 2\nfor f in switch.log return.log; do\n"
                 + (" if [ -f \"$f\" ] && [ ! -L \"$f\" ]; then echo \"$f\"; tail -n 40 \"$f\"; "
                     + "fi\ndone\n")
                 + "f=session/xnuhost.log\nif [ -f \"$f\" ] && [ ! -L \"$f\" ]; then\n"
@@ -278,12 +290,21 @@ final class Stage implements AutoCloseable {
                 + " hardware() { LC_ALL=C grep -oE 'HAL (AIDL|1[.][01])|bluetooth: the AIDL HAL( refused initialize| called back)?|ikernel: (Mac direct file lookup enabled"
                 + "|enter_image pid [0-9]+ /[A-Za-z0-9_./ -]+/(airportd|WiFiAgent|powerd|bluetoothd)$"
                 + "|battery link: (connected, [0-9]+%( charging)?|no initial reading|a write failed)"
-                + "|battery: the bridge did not open|net uplink: (published )?primary=[a-zA-Z0-9_-]+( nameservers=[0-9]+)?"
-                + "|wifi control: (listening|cannot listen|scan done: [0-9]+ networks|join done: associated|DHCP lease( refused| [0-9]+s)|link down|join failed|join could not start|power [01](: errno [0-9]+)?)"
+                + "|battery: the bridge did not open|wifi control: (listening|cannot listen|scan done: [0-9]+ networks|power [01](: errno [0-9]+)?)"
                 + "|wifi: unhandled APPLE80211 req=[0-9]+ set=[01]"
-                + "|bt: (listening|cannot listen|off( [(]no Bluetooth HAL registered)?|guest client connected|HCI open failed|controller did not become ready)"
-                + "|input: power key (down|up)|side key: backlight (on|off)|FE Wi-Fi: (handoff failed|no join requested|join queued|join unavailable))'; }\n"
-                + " { early | hardware | head -n 18; recent | hardware | tail -n 12; } | LC_ALL=C sort -u\n"
+                + "|input: power key (down|up)|side key: backlight (on|off))'; }\n"
+                + " { early | hardware | head -n 18; recent | hardware | tail -n 12; } | uniq\n"
+                + " echo 'Wireless and input events in order'\n"
+                + " LC_ALL=C tr -d '\\000' < \"$f\" | LC_ALL=C grep -oE 'ikernel: (FE Wi-Fi: (connect failed errno [0-9]+|peer rejected|handoff failed|invalid request|no join requested|join queued|join unavailable|control unavailable)"
+                + "|net uplink: (published )?primary=(none|wifi|cellular|wlan[0-9]+|rmnet_data[0-9]+)( nameservers=[0-9]+)?"
+                + "|wifi control: (join done: associated|DHCP lease( refused| [0-9]+s)|link down|join failed(: status [0-9]+ code [0-9]+)?|join could not start(: errno [0-9]+)?|join: no result in [0-9]+ s)"
+                + "|bt: (listening|cannot listen|off|guest client connected(; controller ready)?|init ok|HCI open failed|controller did not become ready)"
+                + "|input: first (touch frame from /dev/input/event[0-9]+ sent to guest|contact detected on /dev/input/event[0-9]+( via slot query)?)"
+                + "|input /dev/input/event[0-9]+ is gone|pen: first pointer frame sent to guest)' | head -n 64\n"
+                + " echo 'Recent frame timings in order'\n"
+                + " recent | LC_ALL=C grep -oE 'GPU presents [0-9]+ attempted [0-9]+ ok [0-9]+ failed, IDFB [0-9]+ publications, [0-9]+ coalesced, queue [0-9]+ max-us, present [0-9]+ max-us, SwapBegin [0-9]+ paced [0-9]+ timed out, SwapEnd [0-9]+ >12[.]5ms, [0-9]+ max-us"
+                + "|WindowServer: [0-9]+ completions over a [0-9.]+ s window, the GPU ran [0-9.]+ ms, placed samples seen this long after the GPU ended it: p50 [0-9]+ ms, p95 [0-9]+ ms, p99 [0-9]+ ms, max [0-9]+ ms, mean [0-9]+ ms"
+                + "|the scanout: [0-9]+ frames to the panel in [0-9.]+ s [(][0-9A-Za-z, ]+[)]( commits: [0-9A-Za-z, .>-]+ unshown)?' | tail -n 24\n"
                 + " echo 'Menu bar services'\n"
                 + " menu() { LC_ALL=C grep -E 'ikernel: (enter_image pid [0-9]+ .*/(MenuBarAgent|SystemUIServer)$|pid [0-9]+ .*/(MenuBarAgent|SystemUIServer)[)] exits, status)' | cut -c1-300; }\n"
                 + " { early | menu | head -n 6; recent | menu | tail -n 6; } | LC_ALL=C sort -u\n"
@@ -329,8 +350,6 @@ final class Stage implements AutoCloseable {
                 + "   printf '%s\\n' \"$addrs\" | runtime/bin/oneios-tool sym --no-index --dsc \"$cache\" --slide 0 --stdin 2>&1 | head -n 66 | cut -c1-240\n"
                 + "  else echo 'Guest cache unavailable'; fi\n"
                 + " fi\n"
-                + " echo 'First input events'\n"
-                + " early | LC_ALL=C grep -E 'ikernel: (input: first (touch|contact)|pen: first pointer)' | head -n 3 | cut -c1-160\n"
                 + "fi\necho '@@LOGS'",
             "@@LOGS");
     }

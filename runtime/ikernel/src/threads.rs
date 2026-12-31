@@ -95,7 +95,7 @@ fn pthread_slot(pthread: u64, registration: Registration) -> Option<(u64, u64, u
 /// Process scheduling tier, matching `proc.rs::UiSchedTier`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessSchedTier {
-    /// `backboardd` and `SpringBoard`: interactive/UI/completion threads run at nice -8.
+    /// `backboardd`, `WindowServer` and `SpringBoard`: interactive/UI/completion threads run at nice -8.
     CompositorOrShell,
     /// Keep legacy QoS at the UI baseline on hosts without utilization clamps.
     UiFloor,
@@ -129,7 +129,7 @@ pub fn classify_process_sched_tier(path: &[u8]) -> ProcessSchedTier {
         Some(slash) => &path[slash + 1..],
         None => path,
     };
-    if base == b"backboardd" || base == b"SpringBoard" {
+    if crate::gpu::is_compositor_process(base) || base == b"SpringBoard" {
         return ProcessSchedTier::CompositorOrShell;
     }
     if contains_bytes(base, b"PosterExtension") || base == b"PosterBoard" {

@@ -107,6 +107,12 @@ fn comm_of(name: &str) -> &str {
     name.split_once(' ').map_or(name, |(_, comm)| comm)
 }
 
+// Match iKernel's gpu::is_compositor_process. The service thread and native
+// render queue need the compositor profile before the first PRESENT arrives.
+fn is_compositor_comm(comm: &str) -> bool {
+    matches!(comm, "backboardd" | "WindowServer")
+}
+
 fn is_poster_comm(comm: &str) -> bool {
     comm == "MercuryPosterEx" || comm == "PosterBoard" || comm.contains("PosterEx")
 }
@@ -2405,8 +2411,7 @@ impl Host {
         let name = format!("{} {comm}", cred.pid);
         // Linux comm keeps only the first 15 bytes of MercuryPosterExtension (and other *PosterEx* extensions).
         let draws_poster = is_poster_comm(&comm);
-        // backboardd can import the poster before its first present or while the panel is blank.
-        let compositor = comm == "backboardd";
+        let compositor = is_compositor_comm(&comm);
         (name, draws_poster, compositor)
     }
 
@@ -7300,6 +7305,18 @@ mod tests {
 
         drop(client_fd);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn window_server_gets_compositor_service_and_render_queue() {
+        let name = "123 WindowServer";
+        let compositor = is_compositor_comm(comm_of(name));
+        assert_eq!(client_thread_profile(compositor, false, name), (-8, 768, true));
+        assert_eq!(native_queue_priority(true, compositor, false, name, 1), K_QUEUE_COMPOSITOR);
+        assert_eq!(native_queue_priority(false, compositor, false, name, 1), 1);
+        assert!(is_compositor_comm("backboardd"));
+        assert!(!is_compositor_comm("WindowServerAux"));
+        assert!(!is_compositor_comm("SpringBoard"));
     }
 
     #[test]

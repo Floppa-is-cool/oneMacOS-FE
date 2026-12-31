@@ -100,7 +100,7 @@ public final class Preflight extends Activity {
             return i;
         });
         setContentView(scroll);
-        text(body, "OneMacOS FE 10 Test", 34, WHITE).setTypeface(Typeface.DEFAULT_BOLD);
+        text(body, "OneMacOS FE 11 Test", 34, WHITE).setTypeface(Typeface.DEFAULT_BOLD);
         text(body, "Experimental   •   " + device, 14, DIM);
         LinearLayout guest = panel(body);
         text(guest, "macOS 27.2.1", 26, WHITE).setTypeface(Typeface.DEFAULT_BOLD);
@@ -148,12 +148,13 @@ public final class Preflight extends Activity {
         }
         restore = button(body, "Restore FE 7 runtime", CARD, BLUE, () ->
             new AlertDialog.Builder(this).setTitle("Restore FE 7 runtime?")
-                .setMessage("This replaces the runtime and keeps your guest, downloads and logs. "
+                .setMessage("This replaces the runtime and removes the FE 11 Bluetooth job if installed. "
+                    + "It keeps your guest, downloads and logs. "
                     + "Wait for confirmation before opening the original FE 7 app.")
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Restore", (dlg, i) -> start(Step.RESTORE)).show());
         remove = button(body, "Remove FE runtime and guest", CARD, AMBER, () -> confirm(Step.REMOVE));
-        text(body, "Built on OneiOS, OneOS and iDroid   ·   FE 10 Test", 13, DIM);
+        text(body, "Built on OneiOS, OneOS and iDroid   ·   FE 11 Test", 13, DIM);
         show("Check finger touch in One UI first. Desktop services and apps may still crash.");
     }
     private void append(String line) {
@@ -364,8 +365,10 @@ public final class Preflight extends Activity {
         start(action, new byte[106]);
     }
     private void start(Step action, byte[] request) {
-        if (!eligible || !ACTIVE.compareAndSet(false, true))
+        if (!eligible || !ACTIVE.compareAndSet(false, true)) {
+            java.util.Arrays.fill(request, (byte)0);
             return;
+        }
         // Repeated reads of one session replace the previous copy. Keep preflight evidence.
         if (action == Step.LOGS) {
             if (lastReport >= 0)
