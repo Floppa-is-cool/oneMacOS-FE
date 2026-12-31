@@ -24,7 +24,7 @@ function showSystem(host) {
   $("#macOS").setAttribute("aria-pressed", String(!host));
   $("#oneUI").setAttribute("aria-pressed", String(host));
   $("h1").textContent = host ? "One UI" : "macOS";
-  $("#version").textContent = host ? state.system || "Android" : "27.2.1";
+  $("#version").textContent = host ? state.system || "Android" : "Golden Gate 27.2.1";
   $("#edition").textContent = host ? "In use" : "Experimental";
   $("#openSystem span").textContent = host ? "Return guide" :
     state.busy ? "View progress" : state.eligible === false ? "Device check" :
@@ -112,20 +112,31 @@ $("#advance").onclick = () => send("advance:" + state.step);
 for (const button of document.querySelectorAll("[data-action]")) {
   button.onclick = () => send(button.dataset.action);
 }
-for (const id of ["motion", "solid", "wallpaper"]) {
-  const field = $("#" + id);
-  field.onchange = () => {
-    const value = id === "wallpaper" ? field.value : String(field.checked);
-    try { localStorage.setItem(id, value); } catch { /* Optional on offline previews. */ }
-    if (id === "wallpaper") document.documentElement.dataset.wall = value;
-    else document.documentElement.classList.toggle(id === "motion" ? "still" : id, field.checked);
+function preference(key, fallback) {
+  try { return localStorage.getItem(key) ?? fallback; } catch { return fallback; }
+}
+function remember(key, value) {
+  try { localStorage.setItem(key, value); } catch { /* Optional for offline previews. */ }
+}
+const stored = preference("wallpaper", "light");
+const wallpaper = stored === "night" ? "dark" : stored;
+for (const choice of document.querySelectorAll("#wallpaper input")) {
+  if (choice.value === wallpaper) choice.checked = true;
+  choice.onchange = () => {
+    document.documentElement.dataset.wall = choice.value;
+    remember("wallpaper", choice.value);
   };
-  try {
-    const saved = localStorage.getItem(id);
-    if (id === "wallpaper" && ["dusk", "night", "wave"].includes(saved)) field.value = saved;
-    else field.checked = saved === "true";
-  } catch { /* Use defaults. */ }
-  field.onchange();
+}
+document.documentElement.dataset.wall = $("#wallpaper :checked").value;
+for (const id of ["motion", "solid"]) {
+  const field = $("#" + id);
+  const apply = () => document.documentElement.classList.toggle(id === "motion" ? "still" : id, field.checked);
+  field.checked = preference(id, "false") === "true";
+  apply();
+  field.onchange = () => {
+    apply();
+    remember(id, String(field.checked));
+  };
 }
 
 window.addEventListener("message", event => {

@@ -5,6 +5,9 @@
   font:16px Inter,Roboto,system-ui,sans-serif;
   color:white;
   background:#10172c;
+  --light:url(assets/golden-gate.webp);
+  --dark:url(assets/golden-gate-dark.webp);
+  --bridge:url(assets/golden-gate-bridge.webp);
   --glass:blur(26px) saturate(145%);
   --edge:1px solid #ffffff42;
   --action:clamp(50px,7vh,65px);
@@ -15,8 +18,8 @@ body,h1,h2,h3,h4,p { margin:0 }
 .symbols { position:absolute; width:0; height:0 }
 body { -webkit-font-smoothing:antialiased; letter-spacing:-.016em; user-select:none }
 svg { width:22px; height:22px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round; flex:none }
-.mac { stroke:none }
-button,select,input { cursor:pointer; font:inherit; color:inherit; letter-spacing:inherit; margin:0; -webkit-tap-highlight-color:transparent }
+.mac { stroke:none; fill:currentColor }
+button,input { cursor:pointer; font:inherit; color:inherit; letter-spacing:inherit; margin:0; -webkit-tap-highlight-color:transparent }
 button { background:none; padding:0; border:0; font-weight:550; min-height:44px }
 button:disabled { opacity:.55; cursor:default }
 button:active:enabled { transform:scale(.97) }
@@ -24,19 +27,12 @@ button:active:enabled { transform:scale(.97) }
 header,nav,button,.actions,.version,.running,.bar,label,.pair { display:flex; align-items:center }
 button { justify-content:center }
 main { position:relative; height:100vh; height:100dvh; isolation:isolate; overflow:hidden; touch-action:pan-y pinch-zoom }
-.wall,.wall::before,.wall::after { position:absolute; inset:0; content:"" }
-.wall { z-index:-1; background:center/cover url(assets/dome.jpg) }
-.wall::before {
-  background:linear-gradient(165deg,#361399 2%,#fb5a87 42%,#ffa070 56%,#48209b 90%);
-  mix-blend-mode:screen; opacity:.66;
-}
-.wall::after { background:linear-gradient(90deg,#100d2bcb,transparent 68%),linear-gradient(#130b3373,transparent 33%,#150e2e18 64%,#05082594) }
-[data-wall=night] .wall::before,.host .wall::before { display:none }
-[data-wall=wave] main:not(.host) .wall {
-  background:radial-gradient(ellipse 96% 120% at 105% -13%,#a7f5ff,#3598ff 43%,#3c42ef 54%,#6131d4 60%,#ffbbae 60.25%,#ff6179 67%,#9b2095 76%,transparent 84%),
-    radial-gradient(ellipse at 32% 135%,#0026d2,#7241eb 46%,#ecaaff 49%,#65189f 49.25%,#ff5e76);
-}
-[data-wall=wave] .wall::before { display:none }
+.wall,.wall::after { position:absolute; inset:0; content:"" }
+.wall { z-index:-1; background:center/cover var(--light) }
+.wall::after { background:linear-gradient(90deg,#090b1bab,#090b1b70 30%,transparent 61%),linear-gradient(transparent 65%,#0b0c1b42) }
+[data-wall=dark] main:not(.host) .wall { background-image:var(--dark) }
+[data-wall=dark] main:not(.host) .wall::after { background:linear-gradient(90deg,#07091b46,transparent 60%) }
+[data-wall=bridge] main:not(.host) .wall { background-image:var(--bridge); background-position:72% center }
 .host .wall { background-image:url(assets/tab-s10-fe.jpg) }
 .host .wall::after { background:linear-gradient(90deg,#081b44b8,transparent 90%),linear-gradient(#0b203974,transparent 55%,#11183955) }
 header {
@@ -50,9 +46,10 @@ header {
 time { font-variant-numeric:tabular-nums }
 .hero { position:absolute; left:8.3%; bottom:29%; text-shadow:0 2px 18px #120d3255 }
 .appicon { display:block; width:clamp(64px,11vh,116px); height:auto; aspect-ratio:1; filter:drop-shadow(0 6px 12px #10043044) }
+.hero .mac { margin-left:-.7vh }
 .host .hero .mac,main:not(.host) .android { display:none }
 h1 { margin:.22em 0 .11em -.05em; font-weight:620; font-size:clamp(64px,min(8.7vw,12vh),128px); line-height:1.08; letter-spacing:-.068em }
-.version { gap:.8em; font-size:clamp(16px,1.52vw,22px); font-weight:470 }
+.version { gap:.8em; font-size:clamp(16px,1.52vw,22px); font-weight:500; text-shadow:0 1px 5px #0009 }
 .version::after { content:""; width:4px; height:4px; background:#ffffffbe; border-radius:50% }
 #edition { order:1 }
 .actions { margin-top:clamp(28px,5.5vh,68px); gap:14px }
@@ -69,9 +66,7 @@ nav [aria-pressed] { padding:0 19px }
 nav [aria-pressed=true] { background:#ffffff38; box-shadow:0 1px 5px #0e0a2b36,inset 0 0 0 1px #ffffff26 }
 nav svg,nav img { width:36px; height:36px; filter:drop-shadow(0 2px 2px #03021747) }
 .divider { width:1px; height:39px; background:#ffffff45; margin:0 5px }
-.cog,.console,.orange,.azure { color:white; padding:5px; border-radius:25%; box-shadow:inset 0 1px 2px #ffffff70 }
-.cog { background:linear-gradient(#dbe3ee,#788499); color:#30394a }
-.console { background:linear-gradient(#343343,#080912); border:2px solid #aeb8c7; padding:6px }
+.orange,.azure { color:white; padding:5px; border-radius:25%; box-shadow:inset 0 1px 2px #ffffff70 }
 .orange { background:linear-gradient(#ffbd53,#ff680b) }
 .azure { background:linear-gradient(#54cfff,#0862ed) }
 dialog {
@@ -93,14 +88,22 @@ dialog p,#status,dt { color:#e1e2f1; overflow-wrap:anywhere }
 #pages button.blue { background:#0877eb; margin:18px 0 12px; font-weight:620 }
 #pages .danger { color:#ff9894 }
 #pages .row { justify-content:start; gap:12px; padding:10px }
-.row svg { width:30px; height:30px }
+.row svg,.row img { width:30px; height:30px }
 .row::after { content:""; width:7px; height:7px; border:solid #ffffff90; border-width:2px 2px 0 0; transform:rotate(45deg); margin:0 7px 0 auto }
 label { justify-content:space-between; gap:6px }
-select { background:#3c3b4e; border:0; border-radius:7px; font-size:14px; padding:6px; max-width:60% }
-input { appearance:none; padding:3px; border-radius:30px; background:#717382; width:42px }
-input::before { content:""; display:block; height:20px; width:20px; border-radius:50%; background:white }
-input:checked { background:#0084ff }
-input:checked::before { margin-left:auto }
+#wallpaper { margin:0; border:0; padding:6px 0 12px; display:flex; gap:8px; min-width:0 }
+#wallpaper legend { color:#e1e2f1; font-size:14px; padding:0 }
+#wallpaper label { display:block; cursor:pointer; padding:0; margin:0; background:none; text-align:center; font-size:13px }
+#wallpaper input { display:block; appearance:none; width:100%; aspect-ratio:1.75; border-radius:9px; margin:0 0 5px;
+  background:center/cover var(--light); box-shadow:inset 0 0 0 1px #ffffff38 }
+#wallpaper [value=dark] { background-image:var(--dark) }
+#wallpaper [value=bridge] { background-image:var(--bridge) }
+#wallpaper :checked { box-shadow:inset 0 0 0 3px #389cff, inset 0 0 0 4px white }
+#wallpaper :focus-visible { outline:2px solid white; outline-offset:1px }
+[role=switch] { appearance:none; padding:3px; border-radius:30px; background:#717382; width:42px }
+[role=switch]::before { content:""; display:block; height:20px; width:20px; border-radius:50%; background:white }
+[role=switch]:checked { background:#0084ff }
+[role=switch]:checked::before { margin-left:auto }
 #about { text-align:center }
 #about svg { width:70px; height:70px }
 dl { display:grid; grid-template-columns:auto 1fr; gap:8px; text-align:left; margin:20px 0 }
@@ -129,6 +132,7 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#080918b0; max-he
 .solid .glass,.solid dialog,.solid header { background:#24253b; backdrop-filter:none }
 @media (orientation:portrait) {
   .wall { background-position:65% center }
+  .wall::after { background:linear-gradient(transparent 20%,#090b1b84 65%,#0b0c1b55) }
   .hero { bottom:25%; left:7% }
   h1 { font-size:clamp(58px,13vw,96px) }
 }
@@ -137,6 +141,7 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#080918b0; max-he
   .brand { font-size:15px; gap:6px }
   .running { font-size:12px; gap:6px }
   time { display:none }
+  .version { font-size:clamp(13px,3.8vw,16px); gap:.55em }
   nav { padding:6px; gap:2px; border-radius:22px }
   nav button,nav [aria-pressed] { font-size:14px; padding:0 7px; height:48px; min-width:44px; gap:5px; border-radius:16px }
   nav img,nav svg { width:28px; height:28px }
@@ -162,7 +167,4 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#080918b0; max-he
   .actions { margin-top:12px }
   .actions button { height:44px }
   .actions .glass { width:44px }
-}
-@media (min-aspect-ratio:4/3) {
-  :root:not([data-wall=wave]) main:not(.host) .wall { background-size:125% auto; background-position:0 49% }
 }

@@ -4,7 +4,7 @@
 import { readFileSync } from "node:fs";
 
 const read = file => readFileSync(new URL("./android/assets/home/" + file, import.meta.url));
-const types = { jpg: "image/jpeg", png: "image/png", woff2: "font/woff2" };
+const types = { webp: "image/webp", jpg: "image/jpeg", png: "image/png", woff2: "font/woff2" };
 const embed = (file, ext) => "data:" + types[ext] + ";base64," + read(file).toString("base64");
 
 function tour() {
@@ -38,7 +38,7 @@ function tour() {
 const page = read("index.html").toString()
   .replace('<link rel="stylesheet" href="style.css">', () => "<style>" + read("style.css") + "</style>")
   .replace('<script defer src="switcher.js"></script>', "")
-  .replace(/assets\/[\w.-]+\.(jpg|png|woff2)/g, embed)
+  .replace(/assets\/[\w.-]+\.(jpg|png|webp|woff2)/g, embed)
   .replace("script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'",
     "script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; font-src data:")
   .replace("Running One UI", "Preview")

@@ -40,8 +40,11 @@ final class Launcher extends WebView {
                         case "index.html" -> "text/html";
                         case "switcher.js" -> "application/javascript";
                         case "style.css" -> "text/css";
-                        case "assets/dome.jpg", "assets/tab-s10-fe.jpg" -> "image/jpeg";
-                        case "assets/one-ui-home.png" -> "image/png";
+                        case "assets/tab-s10-fe.jpg" -> "image/jpeg";
+                        case "assets/golden-gate.webp", "assets/golden-gate-dark.webp",
+                             "assets/golden-gate-bridge.webp" -> "image/webp";
+                        case "assets/finder.png", "assets/terminal.png",
+                             "assets/settings.png", "assets/one-ui-home.png" -> "image/png";
                         case "assets/latin.woff2" -> "font/woff2";
                         default -> null;
                     };

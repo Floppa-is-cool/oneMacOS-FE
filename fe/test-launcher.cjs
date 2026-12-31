@@ -12,7 +12,7 @@ async function test(browser) {
   page.on("pageerror", error => errors.push(error.message));
   page.on("console", msg => { if (msg.type() === "error") errors.push(msg.text().slice(0, 100)); });
   const base = "https://appassets.androidplatform.net/home/";
-  const tour = execFileSync(process.execPath, [path.join(__dirname, "preview.mjs")]);
+  const tour = execFileSync(process.execPath, [path.join(__dirname, "preview.mjs")], {maxBuffer: 8 * 1024 * 1024});
   await page.route("**/*", route => {
     const url = route.request().url();
     if (url === base + "tour") return route.fulfill({ contentType:"text/html", body:tour });
@@ -23,6 +23,33 @@ async function test(browser) {
   const click = selector => page.click(selector);
   const key = name => page.keyboard.press(name);
   const text = selector => page.locator(selector).textContent();
+  async function checkWallpapers(offline) {
+    await click("nav [data-open=settings]");
+    await page.evaluate(() => Promise.all(Array.from(document.images, image => image.decode())));
+    assert.equal(await page.getAttribute("html", "data-wall"), "light");
+    const sources = new Set();
+    for (const name of ["light", "dark", "bridge"]) {
+      await click("#wallpaper [value=" + name + "]");
+      const source = await page.evaluate(async () => {
+        const url = getComputedStyle(document.querySelector(".wall")).backgroundImage;
+        const selected = getComputedStyle(document.querySelector("#wallpaper :checked")).backgroundImage;
+        if (url !== selected) throw Error("Wallpaper and thumbnail differ");
+        const img = new Image();
+        img.src = url.slice(5, -2);
+        await img.decode();
+        if (img.naturalWidth !== 2560) throw Error("Wrong wallpaper size");
+        return img.src;
+      });
+      assert(source.startsWith(offline ? "data:image/webp;" : base + "assets/golden-gate"));
+      sources.add(source);
+    }
+    assert.equal(sources.size, 3);
+    await click("#close");
+    await click("#oneUI");
+    assert(await page.evaluate(() => getComputedStyle(document.querySelector(".wall")).backgroundImage
+      !== getComputedStyle(document.querySelector("#wallpaper :checked")).backgroundImage));
+    await click("#macOS");
+  }
 
   await page.goto(base + "index.html");
   await click("#openSystem");
@@ -66,6 +93,8 @@ async function test(browser) {
   await key("ArrowLeft");
   assert.equal(await text("h1"), "macOS");
 
+  await checkWallpapers(false);
+  await page.evaluate(() => localStorage.removeItem("wallpaper"));
   await page.goto(base + "tour");
   await page.evaluate(() => document.fonts.ready);
   for (const [width, height] of [[1180,760], [800,1280], [360,740], [320,568], [720,360]]) {
@@ -92,11 +121,11 @@ async function test(browser) {
   }
   await page.waitForSelector("text=Tour complete", {state:"visible"});
   await click("#close");
+  await checkWallpapers(true);
   await click("nav [data-open=settings]");
-  await page.selectOption("#wallpaper", "wave");
   await click("#solid");
   await page.reload();
-  await page.waitForSelector("html.solid[data-wall=wave]");
+  await page.waitForSelector("html.solid[data-wall=bridge]");
   assert.deepEqual(errors, []);
   console.log("Launcher checks passed for the Android assets and offline tour at five sizes.");
 }
