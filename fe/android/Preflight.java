@@ -7,7 +7,6 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.pm.FeatureInfo;
 import android.content.pm.PackageManager;
-import android.graphics.Typeface;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
 import android.graphics.drawable.GradientDrawable;
@@ -16,19 +15,20 @@ import android.view.*;
 import android.widget.*;
 import com.fahadali.oneos.core.model.OneiosGpuSupport;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.json.JSONObject;
 
 public final class Preflight extends Activity {
-    private static final int BLUE = 0xff9ec4ff, INK = 0xff10131a, WHITE = 0xfff4f6fb, CARD = 0xff20242c,
-                             DIM = 0xffb5bdcc, AMBER = 0xffffce89;
+    private static final int BLUE = 0xff9ec4ff, INK = 0xff10131a;
     private static final AtomicBoolean ACTIVE = new AtomicBoolean();
     private enum Step { SETUP, PREPARE, CHECK, BOOT, LOGS, RESTORE, REMOVE }
     private Step next = Step.SETUP;
     private boolean eligible;
-    private TextView title, detail, note, log, space;
-    private Button primary, logs, restore, remove;
-    private ProgressBar progress;
-    private String device;
+    private Launcher launcher;
+    private String device, graphics, space, status;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final Runnable publish = this::sync;
     private final StringBuilder history = new StringBuilder();
     private int lastReport = -1;
 
@@ -40,26 +40,6 @@ public final class Preflight extends Activity {
         bg.setColor(color);
         bg.setCornerRadius(dp(24));
         return bg;
-    }
-    private LinearLayout panel(LinearLayout parent) {
-        LinearLayout l = new LinearLayout(this);
-        l.setOrientation(LinearLayout.VERTICAL);
-        l.setBackground(fill(CARD));
-        l.setPadding(dp(22), dp(17), dp(22), dp(19));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-        lp.setMargins(0, dp(14), 0, 0);
-        parent.addView(l, lp);
-        return l;
-    }
-    private TextView text(LinearLayout p, String label, int size, int color) {
-        TextView t = new TextView(this);
-        t.setText(label);
-        t.setTextColor(color);
-        t.setTextSize(size);
-        t.setLineSpacing(dp(2), 1);
-        t.setPadding(0, dp(4), 0, dp(4));
-        p.addView(t);
-        return t;
     }
     private Button button(LinearLayout p, String s, int bg, int fg, Runnable action) {
         Button b = new Button(this);
@@ -86,59 +66,24 @@ public final class Preflight extends Activity {
         OneiosGpuSupport.Facts facts =
             new OneiosGpuSupport.Facts(Build.MODEL, Build.DEVICE, Build.SOC_MODEL, "", "", api);
         eligible = OneiosGpuSupport.INSTANCE.evaluateFe(facts) == OneiosGpuSupport.Result.Unknown.INSTANCE;
-        device = Build.MODEL + "  ·  " + Build.DEVICE + "  ·  " + Build.SOC_MODEL + "  ·  Vulkan " + api;
-        ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(INK);
-        LinearLayout body = new LinearLayout(this);
-        body.setOrientation(LinearLayout.VERTICAL);
-        scroll.addView(body);
-        scroll.setOnApplyWindowInsetsListener((v, i) -> {
+        graphics = api == null ? "Unavailable" : "Vulkan " + api;
+        device = Build.MODEL + "  ·  " + Build.DEVICE + "  ·  " + Build.SOC_MODEL + "  ·  " + graphics;
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(0xff171532);
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
             android.graphics.Insets edges =
-                i.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            int pad = Math.max(dp(18), (v.getWidth() - dp(700)) / 2);
-            v.setPadding(pad + edges.left, dp(18) + edges.top, pad + edges.right, dp(28) + edges.bottom);
-            return i;
+                insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            view.setPadding(edges.left, edges.top, edges.right, edges.bottom);
+            return WindowInsets.CONSUMED;
         });
-        setContentView(scroll);
-        text(body, "OneMacOS FE 11 Test", 34, WHITE).setTypeface(Typeface.DEFAULT_BOLD);
-        text(body, "Experimental   •   " + device, 14, DIM);
-        LinearLayout guest = panel(body);
-        text(guest, "macOS 27.2.1", 26, WHITE).setTypeface(Typeface.DEFAULT_BOLD);
-        text(guest, "26B131   /   Native ARM64 iKernel   /   Samsung Vulkan", 15, BLUE);
-        space = text(guest, "", 14, DIM);
-        text(guest,
-            "Keep FE 7 installed. Setup updates the shared runtime and reuses your prepared guest. "
-                + "Use only one controller at a time. Restore the FE 7 runtime here before going back.",
-            15, DIM);
-        LinearLayout setup = panel(body);
-        title = text(setup, "", 20, WHITE);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        detail = text(setup, "", 16, DIM);
-        progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        progress.setIndeterminate(true);
-        setup.addView(progress, new LinearLayout.LayoutParams(-1, dp(10)));
-        primary = button(setup, "", BLUE, INK, this::advance);
-        note = text(setup, "", 14, AMBER);
-        LinearLayout recovery = panel(body);
-        text(recovery, "Return to One UI", 19, WHITE).setTypeface(Typeface.DEFAULT_BOLD);
-        text(recovery,
-            "Hold both volume keys for 3 seconds. If the tablet stays frozen, hold the Side key and Volume "
-                + "Down for at least 7 seconds to restart. Unsaved work may be lost. If finger touch fails "
-                + "in One UI, restart with the S Pen or keyboard and stop testing.",
-            15, DIM);
-        LinearLayout tools = panel(body);
-        text(tools, "Device report", 19, WHITE).setTypeface(Typeface.DEFAULT_BOLD);
-        logs = button(tools, "Read session logs", 0xff313947, BLUE, () -> start(Step.LOGS));
-        button(tools, "Copy report", 0xff313947, BLUE, () -> {
-            getSystemService(ClipboardManager.class)
-                .setPrimaryClip(ClipData.newPlainText(
-                    "OneMacOS-FE", device + "\n" + space.getText() + "\n" + note.getText() + "\n" + history));
-            Toast.makeText(this, "Copied. Review private details before sharing.", Toast.LENGTH_LONG).show();
-        });
-        log = text(tools, "", 13, DIM);
-        log.setTypeface(Typeface.MONOSPACE);
-        log.setTextIsSelectable(true);
-        log.setMaxLines(20);
+        launcher = new Launcher(this, this::handle);
+        root.addView(launcher);
+        setContentView(root);
+        getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+            android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, () ->
+                launcher.evaluateJavascript("!!(window.androidBack && window.androidBack())", handled -> {
+                    if (!"true".equals(handled) && !ACTIVE.get()) finish();
+                }));
         for (Display.Mode m : getDisplay().getSupportedModes())
             append(m.getPhysicalWidth() + " × " + m.getPhysicalHeight() + "   " + m.getRefreshRate() + " Hz");
         for (int id : InputDevice.getDeviceIds()) {
@@ -146,15 +91,6 @@ public final class Preflight extends Activity {
             if (i != null && (i.isExternal() || i.supportsSource(InputDevice.SOURCE_TOUCHSCREEN)))
                 append(i.getName());
         }
-        restore = button(body, "Restore FE 7 runtime", CARD, BLUE, () ->
-            new AlertDialog.Builder(this).setTitle("Restore FE 7 runtime?")
-                .setMessage("This replaces the runtime and removes the FE 11 Bluetooth job if installed. "
-                    + "It keeps your guest, downloads and logs. "
-                    + "Wait for confirmation before opening the original FE 7 app.")
-                .setNegativeButton("Cancel", null)
-                .setPositiveButton("Restore", (dlg, i) -> start(Step.RESTORE)).show());
-        remove = button(body, "Remove FE runtime and guest", CARD, AMBER, () -> confirm(Step.REMOVE));
-        text(body, "Built on OneiOS, OneOS and iDroid   ·   FE 11 Test", 13, DIM);
         show("Check finger touch in One UI first. Desktop services and apps may still crash.");
     }
     private void append(String line) {
@@ -164,55 +100,65 @@ public final class Preflight extends Activity {
             if (lastReport >= 0)
                 lastReport = Math.max(0, lastReport - 16000);
         }
-        int start = history.length();
-        for (int i = 0; i < 18 && start > 0; i++) start = history.lastIndexOf("\n", start - 2) + 1;
-        log.setText(history.substring(start));
     }
-    private void show(String status) {
-        space.setText(String.format(Locale.ROOT, "%.2f GB available on /data",
-            new StatFs(Environment.getDataDirectory().getPath()).getAvailableBytes() / 10_000_000L / 100.0));
-        progress.setVisibility(View.GONE);
-        primary.setEnabled(eligible);
-        logs.setEnabled(eligible);
-        restore.setEnabled(eligible);
-        remove.setEnabled(eligible);
-        note.setText(status);
-        if (!eligible) {
-            title.setText("Unavailable on this device");
-            detail.setText("Requires SM-X520, gts10fewifi, Exynos 1580 and Vulkan 1.3 or later.");
-            primary.setText("Device check failed");
-            primary.setAlpha(.45f);
-            return;
-        }
-        switch (next) {
-            case SETUP:
-                title.setText("1   Set up and check graphics");
-                detail.setText("Verify the included runtime, open hardware Metal and check pixels, "
-                    + "synchronization and display modes while One UI stays active.");
-                primary.setText("Set up and check GPU");
-                break;
-            case PREPARE:
-                title.setText("2   Prepare macOS");
-                detail.setText("Preparation requires 60 GB free. Extra space is recommended. Use Wi-Fi. "
-                    + "The download is about 13.7 GB. You can retry if interrupted.");
-                primary.setText("Download and prepare macOS");
-                break;
-            case CHECK:
-                title.setText("3   Check readiness");
-                detail.setText("Check the installed guest, hardware graphics, volume keys, battery and "
-                    + "recovery tools. Android stays active.");
-                primary.setText("Run full preflight");
-                break;
-            case BOOT:
-                title.setText("4   Experimental takeover");
-                detail.setText("Review the report first. Save your work and check both volume buttons. The "
-                    + "first test should be a brief boot followed by a return to Android.");
-                primary.setText("Switch to macOS");
-                break;
-            default:
-                throw new IllegalStateException();
+
+    private void show(String message) {
+        space = String.format(Locale.ROOT, "%.2f GB available on /data",
+            new StatFs(Environment.getDataDirectory().getPath()).getAvailableBytes() / 10_000_000L / 100.0);
+        status = message;
+        sync();
+    }
+
+    private void sync() {
+        if (isDestroyed() || isFinishing()) return;
+        ui.removeCallbacks(publish);
+        launcher.send(new JSONObject(Map.of(
+            "model", Build.MODEL + " · " + Build.DEVICE,
+            "chip", Build.SOC_MODEL, "system", "Android " + Build.VERSION.RELEASE,
+            "gpu", graphics, "storage", space, "step", next.name(),
+            "eligible", eligible, "busy", ACTIVE.get(), "status", status)));
+    }
+
+    private String report() {
+        return device + "\n" + space + "\n" + status + "\n" + history;
+    }
+
+    private void handle(String action) {
+        if (action.equals("ready")) {
+            sync();
+        } else if (action.equals("report")) {
+            launcher.send(new JSONObject(Map.of("report", report())));
+        } else if (action.equals("copy") && !ACTIVE.get()) {
+            ClipData clip = ClipData.newPlainText("OneMacOS-FE", report());
+            PersistableBundle extras = new PersistableBundle();
+            extras.putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true);
+            clip.getDescription().setExtras(extras);
+            getSystemService(ClipboardManager.class).setPrimaryClip(clip);
+            Toast.makeText(this, "Copied. Review private details before sharing.", Toast.LENGTH_LONG).show();
+        } else if (eligible && !ACTIVE.get()) {
+            if (action.equals("advance:" + next.name())) advance();
+            else if (action.equals("logs")) start(Step.LOGS);
+            else if (action.equals("remove")) confirm(Step.REMOVE);
+            else if (action.equals("restore")) restoreRuntime();
         }
     }
+
+    private void restoreRuntime() {
+        new AlertDialog.Builder(this).setTitle("Restore FE 7 runtime?")
+            .setMessage("This replaces the runtime and removes the FE 11 Bluetooth job if installed. "
+                + "It keeps your guest, downloads and logs. "
+                + "Wait for confirmation before opening the original FE 7 app.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Restore", (dlg, i) -> start(Step.RESTORE)).show();
+    }
+
+    @Override protected void onDestroy() {
+        ui.removeCallbacks(publish);
+        ((ViewGroup)launcher.getParent()).removeView(launcher);
+        launcher.destroy();
+        super.onDestroy();
+    }
+
     private void advance() {
         if (next == Step.BOOT)
             confirm(next);
@@ -294,7 +240,7 @@ public final class Preflight extends Activity {
                 @Override public void onAuthenticationError(int code, CharSequence error) {
                     if (biometric == auth) {
                         biometric = null;
-                        note.setText("Switch cancelled. " + error);
+                        show("Switch cancelled. " + error);
                     }
                 }
             });
@@ -377,20 +323,18 @@ public final class Preflight extends Activity {
         } else {
             lastReport = -1;
         }
-        primary.setEnabled(false);
-        logs.setEnabled(false);
-        restore.setEnabled(false);
-        remove.setEnabled(false);
-        progress.setVisibility(View.VISIBLE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        note.setText("Waiting for temporary root…");
+        show(action == Step.LOGS ? "Reading the private session report…" : "Waiting for temporary root…");
         Step current = next;
         new Thread(() -> {
             Step after = current;
             String message;
             try (Stage s = new Stage(getApplicationInfo().sourceDir, action == Step.RESTORE, line -> runOnUiThread(() -> {
                 append(line);
-                note.setText(line.replace("@@STEP ", "").replace("@@OK receive runtime ", "Installing "));
+                if (action != Step.LOGS && !isDestroyed()) {
+                    status = line.replace("@@STEP ", "").replace("@@OK receive runtime ", "Installing ");
+                    if (!ui.hasCallbacks(publish)) ui.postDelayed(publish, 100);
+                }
             }))) {
                 if (action != Step.LOGS && action != Step.REMOVE
                     && getSystemService(PowerManager.class).getCurrentThermalStatus()

@@ -1,0 +1,168 @@
+/* Adapted for OneMacOS FE from OneLinux-FE. See Credits.txt. */
+@font-face { font-family:Inter; src:url(assets/latin.woff2) format("woff2"); font-weight:100 900; font-display:swap }
+:root {
+  color-scheme:dark;
+  font:16px Inter,Roboto,system-ui,sans-serif;
+  color:white;
+  background:#10172c;
+  --glass:blur(26px) saturate(145%);
+  --edge:1px solid #ffffff42;
+  --action:clamp(50px,7vh,65px);
+}
+* { box-sizing:border-box }
+body,h1,h2,h3,h4,p { margin:0 }
+[hidden] { display:none!important }
+.symbols { position:absolute; width:0; height:0 }
+body { -webkit-font-smoothing:antialiased; letter-spacing:-.016em; user-select:none }
+svg { width:22px; height:22px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round; flex:none }
+.mac { stroke:none }
+button,select,input { cursor:pointer; font:inherit; color:inherit; letter-spacing:inherit; margin:0; -webkit-tap-highlight-color:transparent }
+button { background:none; padding:0; border:0; font-weight:550; min-height:44px }
+button:disabled { opacity:.55; cursor:default }
+button:active:enabled { transform:scale(.97) }
+:focus-visible { outline:3px solid #77cdff; outline-offset:1px }
+header,nav,button,.actions,.version,.running,.bar,label,.pair { display:flex; align-items:center }
+button { justify-content:center }
+main { position:relative; height:100vh; height:100dvh; isolation:isolate; overflow:hidden; touch-action:pan-y pinch-zoom }
+.wall,.wall::before,.wall::after { position:absolute; inset:0; content:"" }
+.wall { z-index:-1; background:center/cover url(assets/dome.jpg) }
+.wall::before {
+  background:linear-gradient(165deg,#361399 2%,#fb5a87 42%,#ffa070 56%,#48209b 90%);
+  mix-blend-mode:screen; opacity:.66;
+}
+.wall::after { background:linear-gradient(90deg,#100d2bcb,transparent 68%),linear-gradient(#130b3373,transparent 33%,#150e2e18 64%,#05082594) }
+[data-wall=night] .wall::before,.host .wall::before { display:none }
+[data-wall=wave] main:not(.host) .wall {
+  background:radial-gradient(ellipse 96% 120% at 105% -13%,#a7f5ff,#3598ff 43%,#3c42ef 54%,#6131d4 60%,#ffbbae 60.25%,#ff6179 67%,#9b2095 76%,transparent 84%),
+    radial-gradient(ellipse at 32% 135%,#0026d2,#7241eb 46%,#ecaaff 49%,#65189f 49.25%,#ff5e76);
+}
+[data-wall=wave] .wall::before { display:none }
+.host .wall { background-image:url(assets/tab-s10-fe.jpg) }
+.host .wall::after { background:linear-gradient(90deg,#081b44b8,transparent 90%),linear-gradient(#0b203974,transparent 55%,#11183955) }
+header {
+  background:#11112940; backdrop-filter:var(--glass); padding:0 clamp(16px,2.4vw,48px);
+  height:clamp(48px,6.6vh,62px); font-size:15px; font-weight:530; gap:12px;
+}
+.brand { font-size:17px; font-weight:670; gap:10px; margin-right:auto }
+.running { gap:9px; font-size:14px }
+.running::before { content:""; width:8px; height:8px; border-radius:50%; background:#63f7aa; box-shadow:0 0 9px #57ffb687 }
+.control { width:44px }
+time { font-variant-numeric:tabular-nums }
+.hero { position:absolute; left:8.3%; bottom:29%; text-shadow:0 2px 18px #120d3255 }
+.appicon { display:block; width:clamp(64px,11vh,116px); height:auto; aspect-ratio:1; filter:drop-shadow(0 6px 12px #10043044) }
+.host .hero .mac,main:not(.host) .android { display:none }
+h1 { margin:.22em 0 .11em -.05em; font-weight:620; font-size:clamp(64px,min(8.7vw,12vh),128px); line-height:1.08; letter-spacing:-.068em }
+.version { gap:.8em; font-size:clamp(16px,1.52vw,22px); font-weight:470 }
+.version::after { content:""; width:4px; height:4px; background:#ffffffbe; border-radius:50% }
+#edition { order:1 }
+.actions { margin-top:clamp(28px,5.5vh,68px); gap:14px }
+.actions button { height:var(--action); border-radius:100px; box-shadow:0 5px 25px #07021e28 }
+.primary { gap:22px; padding:0 1.65em; color:#151527; font-weight:620; background:#fff; font-size:clamp(16px,1.48vw,22px) }
+.glass { border:var(--edge); background:#e2ebff21; backdrop-filter:var(--glass); box-shadow:inset 0 1px #ffffff25,0 12px 36px #06042359 }
+.actions .glass { width:var(--action) }
+nav {
+  position:absolute; bottom:max(14px,4.7vh); left:50%; transform:translateX(-50%);
+  padding:8px; gap:5px; border-radius:28px; white-space:nowrap; max-width:96vw;
+}
+nav button { height:56px; padding:0 9px; font-size:16px; border-radius:20px; gap:10px }
+nav [aria-pressed] { padding:0 19px }
+nav [aria-pressed=true] { background:#ffffff38; box-shadow:0 1px 5px #0e0a2b36,inset 0 0 0 1px #ffffff26 }
+nav svg,nav img { width:36px; height:36px; filter:drop-shadow(0 2px 2px #03021747) }
+.divider { width:1px; height:39px; background:#ffffff45; margin:0 5px }
+.cog,.console,.orange,.azure { color:white; padding:5px; border-radius:25%; box-shadow:inset 0 1px 2px #ffffff70 }
+.cog { background:linear-gradient(#dbe3ee,#788499); color:#30394a }
+.console { background:linear-gradient(#343343,#080912); border:2px solid #aeb8c7; padding:6px }
+.orange { background:linear-gradient(#ffbd53,#ff680b) }
+.azure { background:linear-gradient(#54cfff,#0862ed) }
+dialog {
+  width:min(490px,95vw); max-height:94vh; max-height:94dvh; padding:0; background:#222034e8;
+  color:white; border:var(--edge); border-radius:24px; backdrop-filter:var(--glass);
+  box-shadow:0 24px 80px #04011585; font-size:15px; line-height:1.48; overscroll-behavior:contain;
+}
+dialog::backdrop { background:#06041c59 }
+.bar { position:sticky; top:0; z-index:1; padding:4px 8px; background:#27263bfa; border-bottom:1px solid #ffffff18 }
+#close { width:44px; border-radius:50% }
+#back { width:44px; position:absolute; left:45px }
+#close svg { background:#ff625d; color:#520000; border-radius:50%; width:18px; height:18px; stroke-width:2.5 }
+h2 { text-align:center; font-size:16px; flex:1; margin:0 74px 0 30px; font-weight:630 }
+#pages { padding:22px }
+h3 { font-weight:650; font-size:23px; letter-spacing:-.035em; margin-bottom:5px }
+h4 { font-size:16px; margin:20px 0 6px }
+dialog p,#status,dt { color:#e1e2f1; overflow-wrap:anywhere }
+#pages button,label,dl { background:#ffffff12; min-height:48px; padding:10px 14px; border-radius:13px; margin-top:5px; width:100% }
+#pages button.blue { background:#0877eb; margin:18px 0 12px; font-weight:620 }
+#pages .danger { color:#ff9894 }
+#pages .row { justify-content:start; gap:12px; padding:10px }
+.row svg { width:30px; height:30px }
+.row::after { content:""; width:7px; height:7px; border:solid #ffffff90; border-width:2px 2px 0 0; transform:rotate(45deg); margin:0 7px 0 auto }
+label { justify-content:space-between; gap:6px }
+select { background:#3c3b4e; border:0; border-radius:7px; font-size:14px; padding:6px; max-width:60% }
+input { appearance:none; padding:3px; border-radius:30px; background:#717382; width:42px }
+input::before { content:""; display:block; height:20px; width:20px; border-radius:50%; background:white }
+input:checked { background:#0084ff }
+input:checked::before { margin-left:auto }
+#about { text-align:center }
+#about svg { width:70px; height:70px }
+dl { display:grid; grid-template-columns:auto 1fr; gap:8px; text-align:left; margin:20px 0 }
+dd { margin:0; text-align:right; overflow-wrap:anywhere }
+ol { display:flex; list-style:none; margin:0 0 18px; padding:0; gap:5px }
+li { flex:1; border-top:4px solid #ffffff38; padding-top:8px; font-size:13px; color:#d5d6e5 }
+li.done { border-color:#53d999 }
+li[aria-current] { border-color:#44acff; color:white; font-weight:650 }
+#space { margin-top:10px; font-weight:600 }
+#recovery p { margin-bottom:14px }
+footer { margin-top:15px; font-size:14px }
+progress { display:block; width:100%; accent-color:#389cff }
+pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#080918b0; max-height:42vh; min-height:100px; overflow:auto; padding:14px; border-radius:12px; user-select:text; font:13px/1.5 monospace }
+.pair { gap:8px }
+#pages .pair button { margin:0 }
+@media (hover:hover) {
+  nav button:hover,.actions .glass:hover,#pages button:enabled:hover { background-color:#ffffff30 }
+  .primary:hover { background:#efedff }
+}
+@media (prefers-reduced-motion:no-preference) {
+  :root:not(.still) .hero { animation:enter .35s ease-out }
+  :root:not(.still) dialog[open] { animation:enter .18s ease-out }
+  :root:not(.still) button { transition:transform .16s,background-color .16s }
+  @keyframes enter { from { opacity:.4; transform:translateY(12px) } }
+}
+.solid .glass,.solid dialog,.solid header { background:#24253b; backdrop-filter:none }
+@media (orientation:portrait) {
+  .wall { background-position:65% center }
+  .hero { bottom:25%; left:7% }
+  h1 { font-size:clamp(58px,13vw,96px) }
+}
+@media (max-width:560px) {
+  header { gap:5px; padding:0 10px }
+  .brand { font-size:15px; gap:6px }
+  .running { font-size:12px; gap:6px }
+  time { display:none }
+  nav { padding:6px; gap:2px; border-radius:22px }
+  nav button,nav [aria-pressed] { font-size:14px; padding:0 7px; height:48px; min-width:44px; gap:5px; border-radius:16px }
+  nav img,nav svg { width:28px; height:28px }
+  .divider { margin:0 2px }
+  .actions { gap:10px }
+  .primary { padding:0 18px; gap:12px }
+  #pages { padding:15px }
+  li { font-size:12px }
+}
+@media (max-height:570px) {
+  header { height:44px }
+  .hero { bottom:auto; top:calc(50% - 115px) }
+  .appicon { width:48px }
+  h1 { font-size:48px }
+  .actions { margin-top:18px }
+  nav { padding:5px; bottom:10px }
+  nav button { height:44px }
+  nav img,nav svg { height:30px; width:30px }
+}
+@media (max-height:400px) {
+  .hero { top:calc(50% - 89px) }
+  .appicon { display:none }
+  .actions { margin-top:12px }
+  .actions button { height:44px }
+  .actions .glass { width:44px }
+}
+@media (min-aspect-ratio:4/3) {
+  :root:not([data-wall=wave]) main:not(.host) .wall { background-size:125% auto; background-position:0 49% }
+}

@@ -1,5 +1,9 @@
 # Building and testing OneiOS
 
+The SM-X520 macOS trial uses a [separate FE 11 build](../fe/FE11.md#building-a-matched-trial).
+Its controller requires the launcher assets at link time. To try the interface without Android,
+run `node fe/preview.mjs > /tmp/OneMacOS-FE.html` and open that file in a browser.
+
 Everything builds on a Linux x86_64 PC, iOS user-space code included (section 9); no Mac is needed. The runtime
 (section 4: xnuhost, the helpers, the phone tools, the package) also builds on a Mac, and its host tests run from
 the Mac in an arm64 Linux container. Long steps run in tmux with `scripts/bg.sh NAME CMD...` (log in `logs/NAME.log`, exit
