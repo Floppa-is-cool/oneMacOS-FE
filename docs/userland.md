@@ -2,6 +2,8 @@
 
 For the [FE macOS trial](../fe/FE11.md), preflight can restore the original Bluetooth Mach services on demand when the guest daemon advertises H4/POSIX transport and the retrying audio plugin is absent. Generic Mac pruning still disables the daemon.
 
+The legacy `com.apple.uart.bluetooth` control now connects to the H4 stream and supports serial settings via socket options. The separate `com.apple.uart.sk.bluetooth` path continues to use Skywalk. The transport chosen by an installed Mac guest still needs verification on the SM-X520.
+
 ## Install user apps
 
 The UIKit [OneiOS app](../userland/OneiOSApp/README.md) and the signed iDroid installer

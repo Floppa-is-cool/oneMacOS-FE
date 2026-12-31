@@ -187,6 +187,32 @@ pub(crate) fn is_control_fd(fd: c_int) -> bool {
     is_inert_ctl(fd)
 }
 
+/// Identity of an unclaimed PF_SYSTEM control placeholder. Other providers
+/// bind a name or replace the descriptor when their connection is established.
+pub(crate) fn control_placeholder(fd: c_int) -> Option<ino_t> {
+    if !is_inert_ctl(fd) || get_socket_int(fd, SO_TYPE) != Some(SOCK_DGRAM) {
+        return None;
+    }
+    // SAFETY: both host calls write only their fixed local output structures.
+    unsafe {
+        let mut addr: sockaddr_un = zeroed();
+        let mut len = size_of::<sockaddr_un>() as socklen_t;
+        let mut meta: stat = zeroed();
+        (getsockname(fd, ptr::from_mut(&mut addr).cast(), &mut len) == 0
+            && addr.sun_family == AF_UNIX as sa_family_t
+            && len as usize == UNIX_PATH_OFFSET
+            && fstat(fd, &mut meta) == 0)
+            .then_some(meta.st_ino)
+    }
+}
+
+/// The provider has installed its stream over the unbound datagram.
+pub(crate) fn control_stream_ready(fd: c_int) {
+    set_inert_ctl(fd, false);
+    cache_socket_kind(fd, SocketKind::Local);
+    kevent::control_socket_ready(fd);
+}
+
 pub(crate) fn get_socket_int(fd: c_int, opt: c_int) -> Option<c_int> {
     let mut value = 0;
     let mut len = size_of::<c_int>() as socklen_t;

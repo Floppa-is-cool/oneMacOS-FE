@@ -2,6 +2,8 @@
 
 The [FE controller](../../fe/FE11.md) invokes `fwprep fe-wifi-once` in the protected stage with one fixed-length request on stdin. Its preflight uses `fwprep fe-mac-jobs ROOT` for Spotlight and Bluetooth. Rollback uses `fwprep fe-mac-jobs ROOT --disable-bluetooth` to remove only the matching generated Bluetooth service.
 
+The Bluetooth preparation tests include a guest with only the legacy UART control, covering stock pruning, conditional activation, repeat preparation and rollback. Use the matching iKernel build for the UART transport.
+
 `oneios-tool build all --profile 24C69 --with-ikernel` (or `--profile 24B156`) runs the complete fetch, kernel,
 guest, helper, runtime-package, SAPD-kit and image flow with shared caches and full available-CPU parallelism.
 `oneios-tool build --help` also lists every standalone fetch, kernel, runtime, ikernel, gsi, guest, image, package,

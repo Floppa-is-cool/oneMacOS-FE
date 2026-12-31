@@ -222,6 +222,33 @@ mod tests {
     }
 
     #[test]
+    fn fe_bluetooth_restores_uart_only_daemon_after_stock_mac_pruning() {
+        let _umask = crate::util::testutil::lock_umask();
+        let root = fixture();
+        let mut executable = image();
+        executable.truncate(32);
+        executable.extend_from_slice(b"BT_HCI_TRANSPORT\0H4:POSIX\0com.apple.uart.bluetooth\0");
+        fs::write(root.join(&PROGRAM[1..]), executable).unwrap();
+        let path = root.join(&KEY[1..]);
+        let cache = root.join("System/Library/xpc/launchd.plist");
+        let hal = root.join("System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver");
+        fs::create_dir_all(&hal).unwrap();
+        let has_job = || {
+            let doc = unmarshal(&fs::read(&cache).unwrap()).unwrap();
+            doc.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap().contains_key(KEY)
+        };
+        // A stock prepare removes the daemon and the retrying audio client.
+        crate::macos::refresh_mac_launchd(root.path()).unwrap();
+        assert!(!has_job() && !path.exists() && !hal.exists());
+        update(root.path(), false).unwrap();
+        crate::macos::refresh_mac_launchd(root.path()).unwrap();
+        assert!(has_job() && path.exists());
+        assert!(!hal.exists());
+        update(root.path(), true).unwrap();
+        assert!(!has_job() && !path.exists());
+    }
+
+    #[test]
     fn fe_bluetooth_rejects_an_active_audio_plugin() {
         let root = fixture();
         let path = root.join(&KEY[1..]);

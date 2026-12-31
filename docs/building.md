@@ -3060,6 +3060,8 @@ and overlay. The builder uses a read-only OS mount and leaves its launchd cache 
 
 The [SM-X520 packaging notes](../fe/FE11.md) cover the FE controller's `fwprep fe-wifi-once` relay and reversible `fwprep fe-mac-jobs` Bluetooth update. Rebuild both the GPU host and the Android phone tool for this trial.
 
+Use the matching iKernel binary for legacy Bluetooth UART clients. Before packaging, run `cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-fwprep -- macos:: --test-threads=1` and `cargo test --locked --manifest-path runtime/ikernel/Cargo.toml --bin ikernel -- bt::tests:: --test-threads=1` with local Unix sockets available.
+
 Use UTF-8 for paths in build environment variables. On startup, `oneios-tool`
 drops variables with invalid UTF-8 names and replaces invalid bytes in values
 with the Unicode replacement character (U+FFFD). Build subprocesses inherit

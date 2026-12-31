@@ -2062,7 +2062,44 @@ fn is_sk_ctl_fd(fd: c_int) -> bool {
     }
 }
 
-/// Intercepts `connect(fd, &sockaddr_ctl, addr_len)` for `com.apple.uart.sk.bluetooth`.
+// com.apple.uart.bluetooth uses a plain H4 stream. Keep the guest's control
+// descriptor and its kqueue registrations, as for the other PF_SYSTEM providers.
+fn connect_uart(fd: c_int, sock: &CStr) -> Sys {
+    let Some(identity) = crate::bsd_net::control_placeholder(fd) else { return Sys::fail(d::EINVAL_) };
+    if is_sk_ctl_fd(fd) {
+        return Sys::fail(d::EBUSY_);
+    }
+    // SAFETY: both fcntls take no additional argument.
+    let (flags, status) = unsafe { (libc::fcntl(fd, libc::F_GETFD), libc::fcntl(fd, libc::F_GETFL)) };
+    if flags < 0 || status < 0 {
+        return Sys::fail(d::EBADF_);
+    }
+    let stream = match serial_proxy(sock, status) {
+        Ok(stream) => stream,
+        Err(e) => return Sys::fail(e),
+    };
+    let cloexec = if flags & libc::FD_CLOEXEC != 0 { libc::O_CLOEXEC } else { 0 };
+    // Recheck after opening the host socket and starting the proxy. A failed
+    // setup leaves the caller's original descriptor and watches untouched.
+    let result = if crate::bsd_net::control_placeholder(fd) != Some(identity) || is_sk_ctl_fd(fd) {
+        Err(d::EBADF_)
+    } else if unsafe { crate::sys::dup3(stream, fd, cloexec) } < 0 {
+        Err(d::err(errno()))
+    } else {
+        Ok(())
+    };
+    // SAFETY: the proxy owns the opposite endpoint. On failure it sees EOF.
+    unsafe { libc::close(stream) };
+    if let Err(e) = result {
+        return Sys::fail(e);
+    }
+    register_fd(fd);
+    crate::bsd_net::control_stream_ready(fd);
+    logf!("ikernel: bt: com.apple.uart.bluetooth connected (fd=%d)", fd);
+    Sys::ok(0)
+}
+
+/// Intercepts `connect(fd, &sockaddr_ctl, addr_len)` for both Bluetooth kernel controls.
 /// Returns `None` for all non-BT sockets so `bsd_net.rs` handles them untouched.
 pub fn connect(fd: c_int, addr_ptr: u64, addr_len: u64) -> Option<Sys> {
     if addr_len < 12 || !valid_guest_range(addr_ptr, 12) {
@@ -2070,20 +2107,24 @@ pub fn connect(fd: c_int, addr_ptr: u64, addr_len: u64) -> Option<Sys> {
     }
     // struct sockaddr_ctl { u8 sc_len; u8 sc_family; u16 ss_sysaddr; u32 sc_id; u32 sc_unit; ... }
     // SAFETY: valid_guest_range verified >= 12 readable bytes.
-    let (sc_family, sc_id, sc_unit) = unsafe {
+    let (sc_family, sysaddr, sc_id, sc_unit) = unsafe {
         let base = addr_ptr as usize as *const u8;
         let family = ptr::read_unaligned(base.add(1));
+        let sysaddr = ptr::read_unaligned(base.add(2).cast::<u16>());
         let id = ptr::read_unaligned(base.add(4).cast::<u32>());
         let unit = ptr::read_unaligned(base.add(8).cast::<u32>());
-        (family, id, unit)
+        (family, sysaddr, id, unit)
     };
-    if sc_family != DARWIN_AF_SYSTEM || sc_id != kCtlSkId {
+    if sc_family != DARWIN_AF_SYSTEM || !matches!(sc_id, kCtlSkId | kCtlUartId) {
         return None;
     }
 
     let mut sock = [0u8; path::kMax];
     if !socket_path(&mut sock) {
         return Some(Sys::fail(d::ENOENT_));
+    }
+    if sc_id == kCtlUartId {
+        return Some(if sysaddr == 2 { connect_uart(fd, cbuf(&sock)) } else { Sys::fail(d::EINVAL_) });
     }
 
     // Reserve a generation before connecting. During power-off another control
@@ -2258,9 +2299,64 @@ fn sk_handle_get_opt(fd: c_int, opt: u32, data_ptr: u64, len_ptr: u64) -> Sys {
     }
 }
 
-/// Intercepts `setsockopt`/`getsockopt` on a connected `com.apple.uart.sk.bluetooth` control fd.
+// The legacy kernel control uses the same Darwin termios structure as
+// the serial device, but passes it through getsockopt and setsockopt.
+fn uart_sockopt(fd: c_int, opt: u32, data: u64, len: u64, get: bool) -> Sys {
+    let need = size_of::<DarwinBtTermios>() as u32;
+    if get {
+        if opt != TIOCGETA {
+            return Sys::fail(d::ENOTSUP_);
+        }
+        let mut cap = 0u32;
+        if !crate::trap::copy_in(ptr::from_mut(&mut cap).cast(), len, size_of::<u32>()) {
+            return Sys::fail(d::EFAULT_);
+        }
+        if data != 0 {
+            if cap < need {
+                return Sys::fail(d::EINVAL_);
+            }
+            let mut t = {
+                let _hold = Hold::new(&BT_FDS_LOCK);
+                // SAFETY: copy the descriptor state under its lock.
+                let entries = unsafe { &*BT_FDS.get() };
+                let Some(e) = entries.iter().find(|e| e.fd == fd) else { return Sys::fail(d::EBADF_) };
+                e.termios
+            };
+            t.ispeed = kLineSpeed;
+            t.ospeed = kLineSpeed;
+            if !crate::trap::copy_out(data, ptr::from_ref(&t).cast(), need as usize) {
+                return Sys::fail(d::EFAULT_);
+            }
+        }
+        if !crate::trap::copy_out(len, ptr::from_ref(&need).cast(), size_of::<u32>()) {
+            return Sys::fail(d::EFAULT_);
+        }
+    } else {
+        if !matches!(opt, TIOCSETA | TIOCSETAW | TIOCSETAF) {
+            return Sys::fail(d::ENOPROTOOPT_);
+        }
+        if len < u64::from(need) {
+            return Sys::fail(d::EINVAL_);
+        }
+        let mut t = DarwinBtTermios::default();
+        if !crate::trap::copy_in(ptr::from_mut(&mut t).cast(), data, need as usize) {
+            return Sys::fail(d::EFAULT_);
+        }
+        let _hold = Hold::new(&BT_FDS_LOCK);
+        // SAFETY: descriptor state is guarded by BT_FDS_LOCK.
+        let entries = unsafe { &mut *BT_FDS.get() };
+        let Some(e) = entries.iter_mut().find(|e| e.fd == fd) else { return Sys::fail(d::EBADF_) };
+        e.termios = t;
+    }
+    Sys::ok(0)
+}
+
+/// Intercepts `setsockopt`/`getsockopt` on connected Bluetooth control fds.
 /// Returns `None` for non-BT fds or socket-level advisory options so `bsd_net.rs` handles them untouched.
 pub fn sockopt(fd: c_int, a: &[u64], get: bool) -> Option<Sys> {
+    if a[1] as c_int == DARWIN_SYSPROTO_CONTROL && is_bt_fd(fd) {
+        return Some(uart_sockopt(fd, a[2] as u32, a[3], a[4], get));
+    }
     if !is_sk_ctl_fd(fd) {
         return None;
     }
@@ -3149,9 +3245,22 @@ fn spawn_proxy(guest_side: c_int, host_side: c_int) -> bool {
 
 /// Connects to `sock_path` (`AF_UNIX`, `SOCK_STREAM`, same-UID verified) and returns the guest-facing socketpair fd.
 pub fn open_device_to(sock_path: &CStr, lflags: c_int) -> Result<c_int, c_int> {
-    let host_fd = connect_bt_sock(sock_path, 0)?;
+    let fd = serial_proxy(sock_path, lflags)?;
+    register_fd(fd);
+    Ok(fd)
+}
+
+fn serial_proxy(sock_path: &CStr, lflags: c_int) -> Result<c_int, c_int> {
+    let host_fd = connect_bt_sock(sock_path, libc::SOCK_NONBLOCK)?;
     // SAFETY: socketpair setup for serial H4 proxy.
     unsafe {
+        // Avoid blocking connect on a stale listener backlog. The worker
+        // uses blocking writes once connected, independent of guest flags.
+        if libc::fcntl(host_fd, libc::F_SETFL, 0) < 0 {
+            let e = d::err(errno());
+            libc::close(host_fd);
+            return Err(e);
+        }
         let mut pair = [0 as c_int; 2];
         let pflags = libc::SOCK_STREAM | libc::SOCK_CLOEXEC | (lflags & libc::O_NONBLOCK);
         if libc::socketpair(libc::AF_UNIX, pflags, 0, pair.as_mut_ptr()) != 0 {
@@ -3165,9 +3274,7 @@ pub fn open_device_to(sock_path: &CStr, lflags: c_int) -> Result<c_int, c_int> {
             libc::fcntl(pair[1], libc::F_SETFL, fl & !libc::O_NONBLOCK);
         }
 
-        register_fd(pair[0]);
         if !spawn_proxy(pair[1], host_fd) {
-            close_fd(pair[0]);
             libc::close(pair[0]);
             libc::close(pair[1]);
             libc::close(host_fd);
@@ -3854,6 +3961,66 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         set_socket(&CString::new(path.as_os_str().as_encoded_bytes()).unwrap());
         (path, listener)
+    }
+
+    #[test]
+    fn uart_control_replaces_only_the_placeholder_and_carries_h4() {
+        let _guard = SK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (path, listener) = skywalk_listener("uart-control");
+        let addr = SockaddrCtl {
+            sc_len: size_of::<SockaddrCtl>() as u8,
+            sc_family: DARWIN_AF_SYSTEM,
+            ss_sysaddr: 2,
+            sc_id: kCtlUartId,
+            sc_unit: 0,
+            sc_reserved: [0; 5],
+        };
+        let connect_to = |fd, a: &SockaddrCtl| connect(fd, ptr::from_ref(a) as u64, size_of::<SockaddrCtl>() as u64);
+        let unrelated = UnixDatagram::unbound().unwrap();
+        assert_eq!(connect_to(unrelated.as_raw_fd(), &addr), Some(Sys::fail(d::EINVAL_)));
+        let mut opened = Sys::default();
+        let args = [DARWIN_AF_SYSTEM as u64, libc::SOCK_STREAM as u64, DARWIN_SYSPROTO_CONTROL as u64];
+        assert!(crate::bsd_net::net_call(crate::gen::B_socket, &args, &mut opened));
+        assert_eq!(opened.err, 0);
+        let fd = opened.v0 as c_int;
+        assert_eq!(connect_to(fd, &SockaddrCtl { ss_sysaddr: 1, ..addr }), Some(Sys::fail(d::EINVAL_)));
+        assert_eq!(connect_to(fd, &SockaddrCtl { sc_id: 0, ..addr }), None);
+        assert!(crate::bsd_net::is_control_fd(fd));
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) }, 0);
+        assert_eq!(connect_to(fd, &addr), Some(Sys::ok(0)));
+        assert!(!crate::bsd_net::is_control_fd(fd));
+        assert!(is_bt_fd(fd));
+        assert_eq!(connect_to(fd, &addr), Some(Sys::fail(d::EINVAL_)));
+        assert_ne!(unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
+        assert_ne!(unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_NONBLOCK, 0);
+        let mut opts = [fd as u64, DARWIN_SYSPROTO_CONTROL as u64, TIOCSETA as u64, 0, 4];
+        assert_eq!(sockopt(fd, &opts, false), Some(Sys::fail(d::EINVAL_)));
+        opts[2] = TIOCGETA as u64;
+        opts[4] = 0;
+        assert_eq!(sockopt(fd, &opts, true), Some(Sys::fail(d::EFAULT_)));
+        opts[1] = 0xffff;
+        assert_eq!(sockopt(fd, &opts, true), None);
+
+        assert!(poll_readable(listener.as_raw_fd(), 2000));
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        let command = [H4_COMMAND, 0x03, 0x0c, 0];
+        assert!(write_all_fd(fd, &command));
+        let mut incoming = [0; 4];
+        peer.read_exact(&mut incoming).unwrap();
+        assert_eq!(incoming, command);
+        let event = [H4_EVENT, 0x0e, 4, 1, 0x03, 0x0c, 0];
+        peer.write_all(&event).unwrap();
+        assert!(poll_readable(fd, 2000));
+        let mut reply = [0u8; 7];
+        assert_eq!(unsafe { libc::read(fd, reply.as_mut_ptr().cast(), reply.len()) }, 7);
+        assert_eq!(reply, event);
+        assert_eq!(crate::kevent::fd_closed(fd), 0);
+        crate::bsd_net::net_fd_closed(fd);
+        close_fd(fd);
+        unsafe { libc::close(fd) };
+        assert_eq!(peer.read(&mut reply).unwrap(), 0);
+        std::fs::remove_file(path).unwrap();
     }
 
     fn connect_skywalk(listener: &UnixListener) -> (UnixDatagram, UnixStream, ChInit) {

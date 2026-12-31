@@ -298,7 +298,7 @@ final class Stage implements AutoCloseable {
                 + " LC_ALL=C tr -d '\\000' < \"$f\" | LC_ALL=C grep -oE 'ikernel: (FE Wi-Fi: ((connect|probe) failed errno [0-9]+|peer rejected|handoff failed|invalid request|no join requested|join queued|join unavailable|control unavailable)"
                 + "|net uplink: (published )?primary=(none|wifi|cellular|wlan[0-9]+|rmnet_data[0-9]+)( nameservers=[0-9]+)?"
                 + "|wifi control: (join done: associated|DHCP acquisition failed|DHCP lease( refused| [0-9]+s)|link down|join failed(: status [0-9]+ code [0-9]+)?|join could not start(: errno [0-9]+)?|join: no result in [0-9]+ s)"
-                + "|bt: (listening|cannot listen|off|guest client connected(; controller ready)?|init ok|HCI open failed|controller did not become ready)"
+                + "|bt: (listening|cannot listen|off|com[.]apple[.]uart[.](sk[.])?bluetooth connected|guest client connected(; controller ready)?|init ok|HCI open failed|initial HCI Reset failed|controller did not become ready)"
                 + "|input: first (touch frame from /dev/input/event[0-9]+ sent to guest|contact detected on /dev/input/event[0-9]+( via slot query)?)"
                 + "|input: touchscreen reconnected on /dev/input/event[0-9]+"
                 + "|input /dev/input/event[0-9]+ is gone|pen: first pointer frame sent to guest)' | head -n 64\n"
