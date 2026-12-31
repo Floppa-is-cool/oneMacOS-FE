@@ -75,7 +75,10 @@ FAKE_NOW
 t=$ONEIOS_TEST_ROOT
 ds=$(cat "$t/state/clock_ds" 2>/dev/null || echo 1000)
 add=$(awk -v s="${1:-1}" 'BEGIN { v = int(s * 10 + 0.5); if (v < 1) v = 1; print v }')
-echo $((ds + add)) > "$t/state/clock_ds"
+# The independent guard can advance this clock at the same time as the
+# return shell. Never expose a truncated or partially overwritten number.
+echo $((ds + add)) > "$t/state/clock_ds.$$" &&
+    mv -f "$t/state/clock_ds.$$" "$t/state/clock_ds"
 FAKE_SLEEP
     cat > "$FIXTURE/bin/kill" <<'FAKE_KILL'
 #!/bin/sh
