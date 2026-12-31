@@ -1,6 +1,6 @@
 # runtime/bridges: the host side of OneiOS's hardware
 
-The [SM-X520 trial](../../fe/FE11.md) queues a directed Wi-Fi scan before the user's single join so the supplicant has the access point's security information. Starting offline queues neither command. The Bluetooth bridge still requires a guest HCI client.
+The [SM-X520 trial](../../fe/FE11.md) keeps the directed Wi-Fi scan and the user's join together on the radio worker. A guest scan cannot replace the security information between those operations. Starting offline queues neither operation. The Bluetooth bridge still requires a guest HCI client.
 
 If the AIDL supplicant is missing during a join session, the bridge also asks
 hwservicemanager for the vendor HIDL station. The bridge tries the 1.4 callbacks first and falls

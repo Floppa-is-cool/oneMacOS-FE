@@ -355,13 +355,9 @@ impl FeSession {
         } else if !(1..=32).contains(&packet[0]) || packet[39] != KEY_PASSPHRASE || !(8..=63).contains(&packet[40]) {
             "invalid request"
         } else if let Some(ctl) = ctl {
-            // The launcher joins before airportd's first scan. Without RSN
-            // elements, even an SAE-only AP would be attempted as WPA2.
-            // Both commands go to the same FIFO worker. Do not send the key
-            // in the scan payload or block startup waiting for the radio.
-            if matches!(ctl.request(-1, CTL_OP_SCAN, &packet[..33]), Some((0, _)))
-                && matches!(ctl.request(-1, CTL_OP_JOIN, &packet), Some((0, _)))
-            {
+            // A guest scan may be busy, reused, cleared or retargeted.
+            // Keep the directed probe and its join in one worker command.
+            if ctl.queue_join(&packet, JoinSource::FeSession) == 0 {
                 "join queued"
             } else {
                 "join unavailable"
@@ -735,38 +731,24 @@ fn acquire_wifi_link(
     timer: &mut Option<LeaseTimer>,
     wait: &LeaseWait,
 ) -> Option<InterfaceLink> {
-    let mut dhcp_dns: Vec<Ipv4Addr> = Vec::new();
-    let mut cur_ip = query_iface_ipv4(ifname);
-    let mut cur_gw = query_iface_gateway(ifname);
-
-    if cur_ip.is_none() || cur_gw.is_none() {
-        if let Some(mac) = read_mac(ifname) {
-            let requested = cur_ip.map(|(ip, _, _)| ip);
-            if let Some(lease) = run_dhcpv4(ifname, mac, requested, Duration::from_secs(6), wait) {
-                if wait.cancelled() {
-                    return None;
-                }
-                let prefix = netmask_to_prefix(lease.netmask);
-                if cur_ip.map(|(ip, _, pfx)| (ip, pfx)) != Some((lease.ip, prefix)) {
-                    if !assign_ipv4(ifname, lease.ip, prefix) {
-                        return None;
-                    }
-                    restore.assigned_wlan_ip = Some((ifname.to_owned(), lease.ip, prefix));
-                }
-                *timer = LeaseTimer::from_ack(&lease, Instant::now());
-                cur_ip = Some((lease.ip, lease.netmask, prefix));
-                if let Some(gw) = lease.router {
-                    cur_gw = Some(gw);
-                }
-                dhcp_dns.extend(lease.dns);
-            }
-        }
-    }
-
+    // An address and a default route may survive Android teardown. Neither
+    // authorizes this association, and neither supplies DNS or a renewal time.
+    // A failed exchange must return to the worker's existing lease retry.
+    let mac = read_mac(ifname).or_else(|| supplicant?.status(4).ok().map(|s| s.mac))?;
+    let lease = run_dhcpv4(ifname, mac, None, Duration::from_secs(6), wait)?;
     if wait.cancelled() {
         return None;
     }
-    let (ip, netmask, prefix) = cur_ip?;
+    let ip = lease.ip;
+    let netmask = lease.netmask;
+    let prefix = netmask_to_prefix(netmask);
+    if query_iface_ipv4(ifname) != Some((ip, netmask, prefix)) {
+        if !assign_ipv4(ifname, ip, prefix) {
+            return None;
+        }
+        restore.assigned_wlan_ip = Some((ifname.to_owned(), ip, prefix));
+    }
+    *timer = LeaseTimer::from_ack(&lease, Instant::now());
     let nl_info = ifindex_of(ifname).map(nl80211_get_link_info).unwrap_or_default();
     let sup_poll = supplicant.and_then(|s| s.status(4).ok()).map(|st| st.poll);
     let sup_freq = supplicant.map(Supplicant::frequency).filter(|&f| f > 0);
@@ -781,10 +763,10 @@ fn acquire_wifi_link(
         ip,
         prefix,
         netmask,
-        gateway: cur_gw,
-        mac: read_mac(ifname),
+        gateway: lease.router,
+        mac: Some(mac),
         mtu: read_mtu(ifname).unwrap_or(1500),
-        dns: dhcp_dns,
+        dns: lease.dns,
         ssid,
         bssid,
         freq_mhz,
@@ -1830,10 +1812,15 @@ fn read_mtu(ifname: &str) -> Option<u32> {
     std::fs::read_to_string(format!("/sys/class/net/{ifname}/mtu")).ok()?.trim().parse::<u32>().ok()
 }
 
-fn iface_has_carrier(ifname: &str) -> bool {
-    let oper = std::fs::read_to_string(format!("/sys/class/net/{ifname}/operstate")).unwrap_or_default();
-    let carrier = std::fs::read_to_string(format!("/sys/class/net/{ifname}/carrier")).unwrap_or_default();
-    oper.trim() == "up" && carrier.trim() == "1"
+fn wifi_carrier(oper: &str, carrier: &str, station: bool) -> bool {
+    // A working Linux station can report IF_OPER_UNKNOWN. Android can also
+    // hide individual sysfs attributes. Explicit loss still wins over a
+    // station that the driver has not removed from its dump yet.
+    match (oper.trim(), carrier.trim()) {
+        ("down" | "lowerlayerdown" | "notpresent" | "testing" | "dormant", _) | (_, "0") => false,
+        ("up", _) | (_, "1") => true,
+        _ => station,
+    }
 }
 
 fn iface_is_admin_up(ifname: &str) -> bool {
@@ -3657,11 +3644,17 @@ trait Radio: Send {
     fn teardown(&mut self);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JoinSource {
+    Guest,
+    FeSession,
+}
+
 enum Cmd {
     Power(bool),
     Scan,
     ScanReused,
-    Join(JoinRequest),
+    Join(JoinRequest, JoinSource),
     Disconnect,
     Sup(u64, SupEvent),
     /// The cellular bearer changed ([`CellNotifier`]).
@@ -3695,6 +3688,23 @@ struct ScanCache {
 }
 
 impl ScanCache {
+    // A session probe may refresh the BSS list, but it does not complete or
+    // redirect a scan requested separately by the guest.
+    fn replace_list(&mut self, list: Vec<ScannedBss>, good: bool) -> usize {
+        let n = list.len();
+        if let Some(current) = &mut self.current {
+            if let Some(fresh) = list.iter().find(|b| b.bssid == current.bssid && b.ssid == current.ssid) {
+                *current = fresh.clone();
+            }
+        }
+        self.list = list;
+        self.generation = self.generation.wrapping_add(1);
+        let now = Instant::now();
+        self.stored_at = Some(now);
+        self.good_until = good.then_some(now + SCAN_REUSE);
+        n
+    }
+
     /// Whether a wildcard scan request at `now` can reuse the last good scan without taking the radio off-channel.
     fn can_reuse(&self, now: Instant, joined: bool, mode: onebridges::switches::JoinedScan) -> bool {
         if self.directed.is_some() || self.good_until.is_none() {
@@ -3863,8 +3873,9 @@ impl Ctl {
     /// Never hold this guard over a radio call, DHCP or another enqueue.
     fn join_publication(&self) -> Option<MutexGuard<'_, VecDeque<Cmd>>> {
         let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        (!self.stop.load(Ordering::Acquire) && !queue.iter().any(|c| c.ends_association() || matches!(c, Cmd::Join(_))))
-            .then_some(queue)
+        (!self.stop.load(Ordering::Acquire)
+            && !queue.iter().any(|c| c.ends_association() || matches!(c, Cmd::Join(..))))
+        .then_some(queue)
     }
 
     /// Acknowledge a guest power or disconnect request against the same state
@@ -3978,6 +3989,39 @@ impl Ctl {
         self.post(KEV_VENDOR_APPLE, KEV_NETWORK_CLASS, KEV_INET_SUBCLASS, code, &kev_in_data(ip, prefix));
     }
 
+    fn queue_join(&self, payload: &[u8], source: JoinSource) -> i32 {
+        let Some(req) = JoinRequest::decode(payload) else { return -libc::EINVAL };
+        match req.to_ow_join() {
+            Ok(mut j) => j.wipe(),
+            Err(e) => return e,
+        }
+        // The worker must see the replacement as soon as the guest
+        // can see ASSOC_RUNNING, even mid-callback on the other thread.
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.with_live(|l| l.powered) {
+            self.with_live(|l| l.assoc_result = ASSOC_FAILED);
+            if req.modern {
+                self.post_80211(APPLE80211_M_ASSOC_DONE, &assoc_done_payload(ASSOC_FAILED, req.bssid));
+            } else {
+                self.post_80211(APPLE80211_M_ASSOC_DONE, &[]);
+            }
+            return -libc::ENXIO;
+        }
+        // The join is under way from the request on: ASSOCIATE_RESULT reads "running" at once.
+        self.scan.lock().unwrap_or_else(PoisonError::into_inner).last_deauth = [0; 10];
+        self.with_live(|l| {
+            l.assoc_result = ASSOC_RUNNING;
+            if l.link != LINK_UP {
+                l.link = LINK_AUTH;
+            }
+        });
+        self.lease_wait.cancel();
+        queue.push_back(Cmd::Join(req, source));
+        drop(queue);
+        self.cv.notify_all();
+        0
+    }
+
     /// One request of a client: the reply (rc, payload), or None when the op takes no reply.
     fn request(&self, client_fd: i32, op: u16, payload: &[u8]) -> Option<(i32, Vec<u8>)> {
         match op {
@@ -4047,38 +4091,7 @@ impl Ctl {
                 let elapsed = cache.stored_at.map_or(Duration::ZERO, |t| t.elapsed());
                 Some((0, encode_scan_page(cache.generation, &cache.list, start, elapsed)))
             }
-            CTL_OP_JOIN => {
-                let Some(req) = JoinRequest::decode(payload) else { return Some((-libc::EINVAL, Vec::new())) };
-                match req.to_ow_join() {
-                    Ok(mut j) => j.wipe(),
-                    Err(e) => return Some((e, Vec::new())),
-                }
-                // The worker must see the replacement as soon as the guest
-                // can see ASSOC_RUNNING, even mid-callback on the other thread.
-                let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-                if !self.with_live(|l| l.powered) {
-                    self.with_live(|l| l.assoc_result = ASSOC_FAILED);
-                    if req.modern {
-                        self.post_80211(APPLE80211_M_ASSOC_DONE, &assoc_done_payload(ASSOC_FAILED, req.bssid));
-                    } else {
-                        self.post_80211(APPLE80211_M_ASSOC_DONE, &[]);
-                    }
-                    return Some((-libc::ENXIO, Vec::new()));
-                }
-                // The join is under way from the request on: ASSOCIATE_RESULT reads "running" at once.
-                self.scan.lock().unwrap_or_else(PoisonError::into_inner).last_deauth = [0; 10];
-                self.with_live(|l| {
-                    l.assoc_result = ASSOC_RUNNING;
-                    if l.link != LINK_UP {
-                        l.link = LINK_AUTH;
-                    }
-                });
-                self.lease_wait.cancel();
-                queue.push_back(Cmd::Join(req));
-                drop(queue);
-                self.cv.notify_all();
-                Some((0, Vec::new()))
-            }
+            CTL_OP_JOIN => Some((self.queue_join(payload, JoinSource::Guest), Vec::new())),
             CTL_OP_DISCONNECT => {
                 self.request_link_change(None);
                 Some((0, Vec::new()))
@@ -4171,10 +4184,10 @@ impl Worker {
     fn handle(&mut self, cmd: Cmd) {
         // Discard work made obsolete while the worker was doing radio I/O.
         // A new scan or join *after* power-on is behind the power commands.
-        if matches!(cmd, Cmd::Scan | Cmd::ScanReused | Cmd::Join(_)) {
+        if matches!(cmd, Cmd::Scan | Cmd::ScanReused | Cmd::Join(..)) {
             let queue = self.ctl.queue.lock().unwrap_or_else(PoisonError::into_inner);
             if queue.iter().any(|c| matches!(c, Cmd::Power(false)))
-                || (matches!(cmd, Cmd::Join(_)) && queue.iter().any(Cmd::ends_association))
+                || (matches!(cmd, Cmd::Join(..)) && queue.iter().any(Cmd::ends_association))
             {
                 return;
             }
@@ -4197,7 +4210,7 @@ impl Worker {
                     self.scan();
                 }
             }
-            Cmd::Join(req) => self.join(req),
+            Cmd::Join(req, source) => self.join(req, source),
             Cmd::Disconnect => self.disconnect(),
             Cmd::Cell(bearer) => self.radio.cell_changed(bearer),
             Cmd::IRadioStartFailed => self.radio.iradio_start_failed(),
@@ -4320,19 +4333,8 @@ impl Worker {
 
     fn store_scan(&self, list: Vec<ScannedBss>, good: bool) -> usize {
         let mut cache = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
-        let n = list.len();
-        if let Some(current) = &mut cache.current {
-            if let Some(fresh) = list.iter().find(|b| b.bssid == current.bssid && b.ssid == current.ssid) {
-                *current = fresh.clone();
-            }
-        }
-        cache.list = list;
-        cache.generation = cache.generation.wrapping_add(1);
-        let now = Instant::now();
-        cache.stored_at = Some(now);
-        cache.good_until = good.then_some(now + SCAN_REUSE);
         cache.busy = false;
-        n
+        cache.replace_list(list, good)
     }
 
     fn scan(&mut self) {
@@ -4408,13 +4410,15 @@ impl Worker {
         true
     }
 
-    fn join(&mut self, req: JoinRequest) {
+    fn join(&mut self, req: JoinRequest, source: JoinSource) {
         // A request admitted during power-up can outlive a failed radio start.
         if !self.ctl.with_live(|l| l.powered) {
             self.publish_failure(ASSOC_FAILED, req.modern, req.bssid);
             return;
         }
-        let Ok(mut join) = req.to_ow_join() else { return };
+        if source == JoinSource::FeSession && self.ctl.join_publication().is_none() {
+            return;
+        }
         if self.pending.is_some() {
             self.radio.leave(); // the earlier join is cut short: iOS's newest request wins
             self.pending = None;
@@ -4422,8 +4426,42 @@ impl Worker {
             self.radio.leave();
             self.left(false, 0);
         }
-        let ies = {
-            let cache = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
+        let probe = if source == JoinSource::FeSession {
+            // Some drivers allow just one SSID per trigger. A wildcard scan
+            // still provides the RSN elements of broadcast personal networks.
+            let result = match self.radio.scan(Some(&req.ssid), false) {
+                Err(e) if e == -libc::EINVAL || e == -libc::EOPNOTSUPP => {
+                    if self.ctl.join_publication().is_none() {
+                        return;
+                    }
+                    self.radio.scan(None, false)
+                }
+                result => result,
+            };
+            match result {
+                Ok(list) => Some(list),
+                Err(e) => {
+                    logi!("ikernel: FE Wi-Fi: probe failed errno {}", -e);
+                    None // preserve the hidden network path in the supplicant
+                }
+            }
+        } else {
+            None
+        };
+        let (join, ies) = {
+            // A leave or replacement during the blocking probe must win.
+            // Publish its results under the same power fence as a guest scan.
+            let _admission = if source == JoinSource::FeSession {
+                let Some(guard) = self.ctl.join_publication() else { return };
+                Some(guard)
+            } else {
+                None
+            };
+            let Ok(mut join) = req.to_ow_join() else { return };
+            let mut cache = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(list) = probe {
+                cache.replace_list(list, true);
+            }
             let (entry, select) = cache.association(&req, Instant::now());
             join.bssid = entry.filter(|_| select).map_or([0; 6], |b| b.bssid);
             if let Some(b) = entry.filter(|_| select) {
@@ -4434,7 +4472,7 @@ impl Worker {
                     b.rssi_dbm
                 );
             }
-            entry.map(|b| b.ies.clone())
+            (join, entry.map(|b| b.ies.clone()))
         };
         logi!(
             "ikernel: wifi control: join: a network name of {} bytes, {}{}",
@@ -5317,6 +5355,7 @@ impl Radio for RealRadio {
             if previous.is_some() {
                 return None;
             }
+            logi!("ikernel: wifi control: DHCP acquisition failed, retry scheduled");
         }
         let ps = disable_power_save(&self.ifname, &mut self.restore, true);
         let allmulti = if link.is_some() {
@@ -5408,9 +5447,10 @@ impl Radio for RealRadio {
     }
 
     fn sample(&mut self) -> (bool, NlLinkInfo) {
-        let carrier = iface_has_carrier(&self.ifname);
+        let oper = std::fs::read_to_string(format!("/sys/class/net/{}/operstate", self.ifname)).unwrap_or_default();
+        let carrier = std::fs::read_to_string(format!("/sys/class/net/{}/carrier", self.ifname)).unwrap_or_default();
         let info = ifindex_of(&self.ifname).map(nl80211_get_link_info).unwrap_or_default();
-        (carrier, info)
+        (wifi_carrier(&oper, &carrier, info.bssid.is_some()), info)
     }
 
     fn cell_changed(&mut self, bearer: HostLink) {
@@ -5958,6 +5998,17 @@ unreachable default dev lo table 254 metric 4278198272\n";
         assert!(apply_pdn_dns_state(&mut cell, matching_without_dns));
         assert!(cell.unwrap().dns.is_empty());
     }
+    #[test]
+    fn wifi_unknown_operstate_preserves_an_active_station_but_never_overrides_loss() {
+        assert!(wifi_carrier("unknown\n", "1\n", false));
+        assert!(wifi_carrier("up", "", false));
+        assert!(wifi_carrier("", "", true));
+        assert!(!wifi_carrier("", "", false));
+        assert!(!wifi_carrier("up", "0", true));
+        assert!(!wifi_carrier("down", "1", true));
+        assert!(!wifi_carrier("lowerlayerdown", "", true));
+    }
+
     #[test]
     fn dhcp_frame_round_trip_extracts_lease_and_dns() {
         let mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
@@ -6921,7 +6972,7 @@ unreachable default dev lo table 254 metric 4278198272\n";
         worker.store_scan(dual_band(Instant::now()).list, true);
         let req = jreq(b"Home", KEY_PMK, &[1; 32], true);
         let missing = || SupEvent::JoinFailed { status: OW_JOIN_NO_NETWORK, code: 0 };
-        worker.join(req.clone());
+        worker.join(req.clone(), JoinSource::Guest);
         assert_eq!(ctl.live_snapshot().bssid, [4; 6]);
         let deadline = worker.pending.as_ref().unwrap().deadline;
         worker.pending.as_mut().unwrap().reselect_at = Some(Instant::now());
@@ -6930,15 +6981,15 @@ unreachable default dev lo table 254 metric 4278198272\n";
         assert_eq!(ctl.live_snapshot().bssid, [0; 6]);
         worker.supplicant_event(missing());
         assert!(worker.pending.is_none());
-        worker.join(req.clone());
+        worker.join(req.clone(), JoinSource::Guest);
         worker.supplicant_event(SupEvent::JoinFailed { status: OW_JOIN_AUTH, code: 15 });
         assert_eq!(ctl.live_snapshot().assoc_result, ASSOC_BAD_KEY);
         let mut explicit = req.clone();
         explicit.bssid = [2; 6];
-        worker.join(explicit);
+        worker.join(explicit, JoinSource::Guest);
         worker.supplicant_event(missing());
         assert!(worker.pending.is_none());
-        worker.join(req);
+        worker.join(req, JoinSource::Guest);
         worker.supplicant_event(missing());
         worker.supplicant_event(SupEvent::Joined);
         assert_eq!(ctl.live_snapshot().bssid, [7; 6], "report the actual AP after fallback");
@@ -7061,8 +7112,7 @@ unreachable default dev lo table 254 metric 4278198272\n";
         let packet = jreq(b"Home", KEY_PASSPHRASE, b"test-only", true).encode();
         assert_eq!(transfer(&packet), "join queued");
         let next = || ctl.queue.lock().unwrap().pop_front().unwrap();
-        worker.handle(next()); // directed scan
-        worker.handle(next()); // one join
+        worker.handle(next()); // directed scan and one join
         worker.handle(next()); // supplicant callback and lease
         assert!(ctl.queue.lock().unwrap().is_empty());
         assert_eq!(*log.lock().unwrap(), ["scan 4", "join Home key=9 ies=true", "configure len=4"]);
@@ -7072,6 +7122,87 @@ unreachable default dev lo table 254 metric 4278198272\n";
         assert_eq!(live.ipv4, Some((Ipv4Addr::new(192, 168, 7, 20), 24)));
         assert_eq!(live.gateway, Some(Ipv4Addr::new(192, 168, 7, 1)));
         assert_eq!(live.dns, vec![Ipv4Addr::new(192, 168, 7, 1)]);
+    }
+
+    #[test]
+    fn fe_probe_survives_busy_guest_scan_and_honors_cancel_before_authentication() {
+        use onebridges::wifi::supplicant::{plan_join, KM_SAE};
+        struct ProbeRadio {
+            ctl: Arc<Ctl>,
+            cancel: bool,
+        }
+        impl Radio for ProbeRadio {
+            fn scan(&mut self, ssid: Option<&[u8]>, joined: bool) -> Result<Vec<ScannedBss>, i32> {
+                assert!(!joined);
+                if let Some(ssid) = ssid {
+                    assert_eq!(ssid, b"Home");
+                    return Err(-libc::EINVAL); // driver accepts a single probe per scan
+                }
+                if self.cancel {
+                    self.ctl.request_link_change(Some(false));
+                } else {
+                    self.ctl.request(-1, CTL_OP_SCAN_CLEAR, &[]);
+                }
+                let mut ap = dual_band(Instant::now()).list.remove(0);
+                ap.ies[19] = 8; // SAE only
+                ap.ies[20] = 0xc0;
+                Ok(vec![ap])
+            }
+            fn join(&mut self, join: &OwJoin, ies: Option<&[u8]>) -> Result<(), i32> {
+                assert!(!self.cancel);
+                let security = security_parse(ies.unwrap());
+                let plan = plan_join(join, Some(&security)).unwrap();
+                assert_eq!(plan.key_mgmt, KM_SAE);
+                assert!(plan.sae_password && plan.require_pmf);
+                Ok(())
+            }
+            fn power(&mut self, _: bool) -> Result<(), i32> {
+                unreachable!()
+            }
+            fn configure(&mut self, _: &[u8], _: Option<[u8; 6]>, _: &LeaseWait) -> Option<InterfaceLink> {
+                unreachable!()
+            }
+            fn leave(&mut self) {
+                unreachable!()
+            }
+            fn link_lost(&mut self) {
+                unreachable!()
+            }
+            fn sample(&mut self) -> (bool, NlLinkInfo) {
+                unreachable!()
+            }
+            fn teardown(&mut self) {}
+        }
+
+        for cancel in [false, true] {
+            let ctl = Arc::new(Ctl::new(LiveWifi::from_link(true, None, false, None, *b"IN")));
+            let mut worker = Worker {
+                ctl: ctl.clone(),
+                radio: Box::new(ProbeRadio { ctl: ctl.clone(), cancel }),
+                pending: None,
+                reuse_done_at: None,
+                next_sample: None,
+                signal_sent: None,
+            };
+            let next = || ctl.queue.lock().unwrap().pop_front().unwrap();
+            ctl.request(-1, CTL_OP_SCAN, &[0]);
+            assert!(matches!(next(), Cmd::Scan)); // wildcard already in flight
+            let packet = jreq(b"Home", KEY_PASSPHRASE, b"test-only", true).encode();
+            assert_eq!(ctl.queue_join(&packet, JoinSource::FeSession), 0);
+            ctl.request(-1, CTL_OP_SCAN, b"\x05Other");
+            worker.finish_scan(None, Ok(Vec::new())); // guest probe requeued behind join
+            worker.handle(next());
+            assert_eq!(worker.pending.is_some(), !cancel);
+            let cache = ctl.scan.lock().unwrap();
+            if cancel {
+                assert!(cache.list.is_empty());
+                assert!(!ctl.live_snapshot().powered);
+            } else {
+                assert!(cache.busy);
+                assert_eq!(cache.directed.as_deref(), Some(&b"Other"[..]));
+                assert!(matches!(next(), Cmd::Scan));
+            }
+        }
     }
 
     #[test]
