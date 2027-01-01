@@ -63,6 +63,12 @@ pub fn dispatch(args: &[String]) -> Result<()> {
         "fe-wifi-once" if rest.is_empty() => fe_session::serve(false),
         "fe-wifi-once" if rest == ["--worker"] => fe_session::serve(true),
         "fe-mac-jobs"
+            if rest.len() == 2
+                && matches!(rest[1].as_str(), "--storefront" | "--storefront-status" | "--disable-storefront") =>
+        {
+            macos::fe_store::run(std::path::Path::new(&rest[0]), &rest[1])
+        }
+        "fe-mac-jobs"
             if rest.len() == 1
                 || (rest.len() == 2 && matches!(rest[1].as_str(), "--disable-bluetooth" | "--bluetooth-status")) =>
         {

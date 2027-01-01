@@ -24,6 +24,7 @@ use crate::util::{
 };
 
 pub(crate) mod fe_bluetooth;
+pub(crate) mod fe_store;
 
 pub const MAC_DEVICE: &str = "MacBookAir10,1";
 

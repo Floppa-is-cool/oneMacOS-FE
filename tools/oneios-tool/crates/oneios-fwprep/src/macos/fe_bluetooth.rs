@@ -16,7 +16,7 @@ const PROGRAM: &str = "/usr/sbin/bluetoothd";
 // startup unless four iOS transport strings all lived in the executable.
 // Check the ARM64 code instead. iKernel's proc::guest_env supplies H4:POSIX
 // only with a live bridge, so the launch job must not hardcode a transport.
-fn has_arm64_executable(data: &[u8]) -> bool {
+pub(super) fn has_arm64_executable(data: &[u8]) -> bool {
     use oneios_a64::dsc::{macho_slices, u32_at, Macho};
 
     macho_slices(data).into_iter().any(|(offset, len)| {
@@ -177,13 +177,13 @@ fn configure(root: &Path, rollback: bool, inspect: bool) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::plistx::{dict, s, strs};
     use crate::util::testutil::TempDir;
     use std::fs;
 
-    fn image() -> Vec<u8> {
+    pub(in crate::macos) fn image() -> Vec<u8> {
         // ARM64 MH_EXECUTE, one __TEXT segment and a single ret instruction.
         // No transport identifiers in this executable.
         let mut bytes = vec![0; 188];
