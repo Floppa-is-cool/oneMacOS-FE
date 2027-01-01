@@ -7241,6 +7241,10 @@ shared mixer that recovered playback. The [au Galaxy S22](s22.md) matches
 SCG13 model and device on taro with SM8450 and keeps
 Samsung bridges and Treble haptics. Both profiles require iKernel and hardware Metal.
 
+## SM-X520 Bluetooth discovery
+
+The [FE15 Mac transport](../fe/FE15-bt.md) publishes a serial client for the available H4 bridge and reconciles imported device-tree properties in memory. Look for actual daemon discovery, a transport open, an accepted peer and HCI replies before testing BLE and Classic independently. FE14 reached daemon entry without a recorded connection. The Samsung AIDL backend stays in place.
+
 ## SM-X520 Wi-Fi experiment
 
 [FE14](../fe/FE14-wifi.md) extends the FE13 managed session described below. A transient carrier sample schedules a recheck. Confirmed loss withdraws the old routes and permits a bounded recovery on the selected vendor network when the launcher requested it. The initial address and the three-minute follow-up each trigger a read-only interface, route and resolver check. The tablet also has independent [touch](../fe/FE14-touch.md) and [Bluetooth](../fe/FE14-bt.md) procedures.

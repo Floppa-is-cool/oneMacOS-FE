@@ -556,9 +556,11 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
             b"/dev/oneios-appmount" => return open_package_appmount(lflags),
             b"/dev/idroid-mic-pcm" => return open_microphone(lflags, false),
             b"/dev/idroid-mic-demand" => return open_microphone(lflags, true),
-            b"/dev/btwake" if crate::bt::is_available() => return crate::bt::open_wake(lflags),
-            b"/dev/cu.bluetooth" | b"/dev/uart.bluetooth" | b"/dev/bt-hci" if crate::bt::is_available() => {
-                return crate::bt::open_device(host_path, lflags)
+            _ if crate::bt::available_device(host_path) => {
+                if crate::bt::is_wake_path(host_path) {
+                    return crate::bt::open_wake(lflags);
+                }
+                return crate::bt::open_device(host_path, lflags);
             }
             b"/dev/cu.gps" | b"/dev/uart.gps" | b"/dev/tty.gps" | b"/dev/gnss" if crate::gnss::is_available() => {
                 return crate::gnss::open_device(host_path, lflags)
@@ -691,7 +693,7 @@ unsafe fn stat_into(host_path: &CStr, follow: bool, out: &mut d::stat64_, pre_st
             out.rdev = rdev as i32;
             return Sys::ok(0);
         }
-        if err == ENOENT && crate::bt::is_available() && crate::bt::stat_device(host_path, &mut st) {
+        if err == ENOENT && crate::bt::available_device(host_path) && crate::bt::stat_device(host_path, &mut st) {
             d::stat_from_linux(&st, out);
             return Sys::ok(0);
         }
@@ -3153,7 +3155,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if crate::fairplay_keys::is_device_path(hp) {
                 return if amode & X_OK != 0 { Sys::fail(d::EACCES_) } else { Sys::ok(0) };
             }
-            if crate::bt::is_available() && crate::bt::is_device_path(hp) {
+            if crate::bt::available_device(hp) {
                 return if amode & X_OK != 0 { Sys::fail(d::EACCES_) } else { Sys::ok(0) };
             }
             if crate::gnss::is_available() && crate::gnss::is_device_path(hp) {
@@ -4628,7 +4630,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("oneios-bt-stat-{}.sock", std::process::id()));
         let listener = UnixListener::bind(&path).unwrap();
         let socket = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
-        for dev in [c"/dev/uart.bluetooth", c"/dev/cu.bluetooth", c"/dev/bt-hci"] {
+        for dev in [c"/dev/uart.bluetooth", c"/dev/cu.bluetooth", c"/dev/bt-hci", c"/dev/tty.bluetooth"] {
             let fd = crate::bt::open_device_to(&socket, dev, O_RDWR).unwrap();
             let (_remote, _) = listener.accept().unwrap();
             let mut linux: libc::stat = unsafe { zeroed() };

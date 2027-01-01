@@ -52,6 +52,8 @@ pub mod skywalk_nexus;
 
 /// Primary POSIX serial H4 device node checked by `bluetoothd`.
 pub const kCuDevice: &CStr = c"/dev/cu.bluetooth";
+/// The corresponding macOS IOSerialBSDClient dial-in path.
+pub const kTtyDevice: &CStr = c"/dev/tty.bluetooth";
 /// Alternate UART H4 device node.
 pub const kUartDevice: &CStr = c"/dev/uart.bluetooth";
 /// Wake GPIO stub node opened by `bluetoothd`'s POSIX UART driver.
@@ -1041,10 +1043,18 @@ pub(crate) fn control_id(name: &[u8]) -> Option<Result<u32, c_int>> {
 
 // Index is the Darwin minor number. Keep the alias used to open the H4
 // stream so stat, fstat and F_GETPATH agree even after a dup.
-const DEVICES: [&CStr; 4] = [c"/dev/uart.bluetooth", c"/dev/cu.bluetooth", c"/dev/btwake", c"/dev/bt-hci"];
+const DEVICES: [&CStr; 5] = [kUartDevice, kCuDevice, kWakeDevice, kHciDevice, kTtyDevice];
 
-pub fn is_device_path(host_path: &CStr) -> bool {
-    DEVICES.contains(&host_path)
+fn is_device_path_for(host_path: &CStr, mac: bool) -> bool {
+    (mac || host_path != kTtyDevice) && DEVICES.contains(&host_path)
+}
+
+pub fn available_device(host_path: &CStr) -> bool {
+    // Stat misses and access checks are hot. Never probe the bridge for an
+    // unrelated path. Only the Mac serial service has the new dial-in alias.
+    host_path.to_bytes().starts_with(b"/dev/")
+        && is_device_path_for(host_path, crate::identity::mac())
+        && is_available()
 }
 
 pub fn is_wake_path(host_path: &CStr) -> bool {
@@ -3156,6 +3166,10 @@ pub fn open_wake(lflags: c_int) -> Sys {
     if fd < 0 {
         Sys::fail(d::err(errno()))
     } else {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if crate::identity::mac() && !LOGGED.swap(true, Ordering::Relaxed) {
+            ilog!(kLaunch, "ikernel: bt: stage wake open");
+        }
         Sys::ok(fd as u64)
     }
 }
@@ -4031,6 +4045,16 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         set_socket(&CString::new(path.as_os_str().as_encoded_bytes()).unwrap());
         (path, listener)
+    }
+
+    #[test]
+    fn macos_bluetooth_dialin_is_limited_to_mac_transport() {
+        assert!(is_device_path_for(kTtyDevice, true));
+        assert!(!is_device_path_for(kTtyDevice, false));
+        assert!(!is_device_path_for(c"/dev/cu.gps", true));
+        for dev in [kUartDevice, kCuDevice, kWakeDevice, kHciDevice] {
+            assert!(is_device_path_for(dev, false) && is_device_path_for(dev, true));
+        }
     }
 
     #[test]

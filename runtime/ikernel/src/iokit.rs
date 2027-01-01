@@ -17,6 +17,7 @@ mod acm;
 mod awdl;
 mod car_touch;
 pub(crate) mod fairplay;
+mod mac_bt;
 mod pointer;
 mod time_sync;
 
@@ -3026,6 +3027,9 @@ fn add_bluetooth() {
     }
     let mut mac = crate::bt::kFallbackMac;
     let _ = crate::bt::read_mac(&mut mac);
+    if identity::mac() {
+        mac_bt::publish(building_nodes(), &mac);
+    }
     let enc = crate::bt::kTransportEncodingVm.to_le_bytes();
     let spd = (crate::bt::kLineSpeed as u32).to_le_bytes();
     let set_prop = |dict: &mut Vec<(Vec<u8>, Value)>, key: &[u8], val: Value| {
@@ -3743,7 +3747,9 @@ fn matches(i: c_int, m: &Value) -> bool {
 }
 
 fn match_all(m: &Value) -> Vec<c_int> {
-    (0..g_nodes().len() as c_int).filter(|&i| matches(i, m)).collect()
+    let found: Vec<_> = (0..g_nodes().len() as c_int).filter(|&i| matches(i, m)).collect();
+    mac_bt::note_match(m, !found.is_empty());
+    found
 }
 
 // ---- per-process objects ----------------------------------------------------------------------
@@ -8127,6 +8133,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             // io_registry_entry_from_path
             let p = rd.cstr();
             let i = from_path(&p);
+            mac_bt::note(&p, i >= 0);
             if log_on(Log::kMissing) {
                 let pc = nul_terminated(&p);
                 logf!("IOKit path %s -> %d", pc.as_ptr() as *const c_char, i);
@@ -8143,6 +8150,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             // io_device_tree_entry_exists_with_name
             let nm = rd.cstr();
             let any = g_nodes().iter().any(|nd| (nd.planes & 2) != 0 && nd.name == nm);
+            mac_bt::note(&nm, any);
             out.u32(u32::from(any));
             true
         }
@@ -8227,7 +8235,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             let nm = rd.cstr();
             let cap = rd.u32();
             let mut snapshot = Value::default();
-            let Some(v) = single_property(node, &nm, &mut snapshot, nm == b"PerformanceStatistics") else {
+            let value = single_property(node, &nm, &mut snapshot, nm == b"PerformanceStatistics");
+            mac_bt::note(&nm, value.is_some());
+            let Some(v) = value else {
                 out.ret = kIOReturnNoResources;
                 return true;
             };
@@ -8297,6 +8307,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             } else {
                 v = lookup_on(node);
             }
+            mac_bt::note(&nm, v.is_some());
             // Once a process for each: the compositor asks its display for two of them (underrun,
             // IdleState) every few frames.
             if log_on(Log::kMissing)

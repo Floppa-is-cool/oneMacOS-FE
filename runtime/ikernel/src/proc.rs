@@ -2288,6 +2288,15 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     loader::airplay::prepare(path_cstr);
     loader::radio::prepare(path_cstr);
     wait_for_backboard(path_cstr);
+    if path_cstr == c"/usr/sbin/bluetoothd" && crate::identity::mac() {
+        // Check the first effective value after launchd and guest environment
+        // merging. Never print guest-provided values or the rest of envp.
+        // SAFETY: envp is the terminated copy used to build the initial stack.
+        let offered =
+            unsafe { find_env_value(envp, b"BT_HCI_TRANSPORT=").is_some_and(|s| CStr::from_ptr(s) == c"H4:POSIX") };
+        let state = if offered { c"offered" } else { c"unavailable" };
+        ilog!(kLaunch, "ikernel: bt: stage H4 %s", state.as_ptr());
+    }
     ilog!(kLoad, "exec %s: dyld %#llx sp %#llx", path_cstr.as_ptr(), dyld.entry, sp);
     let r = threads::GuestRegs { x: [0; 8], sp, pc: dyld.entry, x18: 0 };
     wait_pid_hold();
