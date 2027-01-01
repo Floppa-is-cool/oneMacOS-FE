@@ -59,6 +59,16 @@ public final class TrialUpgrade {
             "ikernel: FE Wi-Fi: reconnect attempt 1", "ikernel: bt: stage serial open",
             "ikernel: bt: stage LE advertisement", "ikernel: bt: stage Classic SSP complete",
             "ikernel: bt: stage H4 offered", "ikernel: bt: stage registry ready",
+            "ikernel: bt: stage H4 callout", "ikernel: bt: stage serial rate set",
+            "ikernel: bt: stage match IOBluetoothHCIController miss",
+            "ikernel: bt: stage property transport-speed hit",
+            "ikernel: Mac DNS: TCP retry", "ikernel: Mac DNS: TCP answer",
+            "FE touch startup reports=220",
+            "ikernel: FE motion drag kms n=32 total=32 sum_us=355500 us p50=11111 p95=11150 p99=11200 max=11200 fps_x100=9001",
+            "ikernel: FE load us=7000000 input=scroll cpu_permille=423 used_mib=5102 case_dc=317 cell_dc=254 soc_dc=-1",
+            "ikernel: FE launch pid 189 setup_us=37611 cpu_us=9940 hint=skipped",
+            "ikernel: jetsam: batch recovered after 2, available 999000 kB",
+            "ikernel: guest reboot requested by pid 1, flags 0x8: ending guest session",
             "ikernel: bt: stage probe controller miss", "ikernel: bt: stage wake open",
             "ikernel: input: released silent touchscreen on wake",
             "FE touch ready node=10 tsp=1 pm=unsupported live=0 inhibited=0 enabled=? irq=173 chip=himax",
@@ -86,7 +96,7 @@ public final class TrialUpgrade {
         reportFixture();
         var upgrade = Stage.class.getDeclaredMethod("upgrade", String.class);
         upgrade.setAccessible(true);
-        var pin = Stage.class.getDeclaredField("FE14_LIST");
+        var pin = Stage.class.getDeclaredField("FE15_LIST");
         pin.setAccessible(true);
         String previous;
         try (ZipFile zip = new ZipFile(args[0]);
@@ -94,18 +104,23 @@ public final class TrialUpgrade {
             previous = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(list.readAllBytes()));
         }
         if (!previous.equals(pin.get(null)) || previous.equals(Pins.LIST))
-            throw new AssertionError("Expected distinct FE 14 and FE 15 manifests");
+            throw new AssertionError("Expected distinct FE 15 and FE 16 manifests");
         for (boolean old : new boolean[]{false, true}) {
             try (Stage s = new Stage(args[1], old, ignored -> {})) {
                 verifyAssets(s);
                 String script = (String)upgrade.invoke(s, previous);
-                if (script.contains("--disable-bluetooth") != old || script.contains("--disable-storefront"))
+                if (script.contains("--disable-bluetooth") != old || script.contains("--disable-storefront") != old)
+                    throw new AssertionError("FE15 rollback must undo both generated jobs");
+                var earlier = Stage.class.getDeclaredField("FE14_LIST");
+                earlier.setAccessible(true);
+                String legacy = (String)upgrade.invoke(s, earlier.get(null));
+                if (legacy.contains("--disable-bluetooth") != old || legacy.contains("--disable-storefront"))
                     throw new AssertionError("FE14 can only undo its Bluetooth job on rollback");
                 Files.writeString(Path.of(old ? "rollback.sh" : "update.sh"), "set -eu\n" + script);
                 if (old) {
                     String restore = (String)upgrade.invoke(s, Pins.LIST);
                     if (!restore.contains("--disable-storefront") || !restore.contains("--disable-bluetooth"))
-                        throw new AssertionError("FE15 rollback must undo both generated jobs");
+                        throw new AssertionError("FE16 rollback must undo both generated jobs");
                     Files.writeString(Path.of("restore.sh"), "set -eu\n" + restore);
                 }
             }

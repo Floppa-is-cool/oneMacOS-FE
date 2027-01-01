@@ -27,6 +27,7 @@ final class Stage implements AutoCloseable {
     private static final String FE12_LIST = "b0e8ee0abdd1a71213dc962336d50af15a329b5d602b595560367035bf771eb7";
     private static final String FE13_LIST = "df74a0068c66c008776b70b6b0291cc455341d65534249be7bfa059977162f8d";
     private static final String FE14_LIST = "65e03e2d760dd3736df93648434cf781ffe4398d19cf74c8a02cd158743b4493";
+    private static final String FE15_LIST = "5e674f70b1dcd1d440b6141a5ad3f4e0af226cb8cbcbd5cdba9d5ad201e8f250";
     static final String TOUCH_PROMPT = "Slide a bare finger for 4 seconds, then lift. Keep the S Pen away.";
     static final String TOUCH = "FE touch ((before|android|open|ready|resume|summary|after) "
         + "(node=-?[0-9]+ tsp=[0-9,?-]+ pm=(active|suspended|suspending|resuming|unsupported|unknown) live=-?[0-9]+"
@@ -34,7 +35,7 @@ final class Stage implements AutoCloseable {
         + "|syn=[0-9]+ button=[0-9]+ down=[0-9]+ pos=[0-9]+ drops=[0-9]+ recovered=[0-9]+ misses=[0-9]+ sent=[0-9]+ rejected=[0-9]+ wheel=[0-9]+)"
         + "|handoff (unavailable|mismatch|unconfirmed|busy|adopted)|first slot frame us [0-9]+"
         + "|fallback checks=[0-9]+ held=[0-9]+ frames=[0-9]+ errors=[0-9]+ native=[01]"
-        + "|HID (ready|missing|rejected)( us [0-9]+)?)";
+        + "|startup reports=[0-9]+|HID (ready|missing|rejected)( us [0-9]+)?)";
     static final String BT = "ikernel: (enter_image pid [0-9]+ /usr/sbin/bluetoothd"
         + "|pid [0-9]+ [(]/usr/sbin/bluetoothd[)] exits, status (0x[0-9a-f]+|[0-9]+)"
         + "|bt: (listening|cannot listen|off|com[.]apple[.]uart[.](sk[.])?bluetooth connected"
@@ -42,7 +43,8 @@ final class Stage implements AutoCloseable {
         + "|controller did not become ready|failed to construct HCI controller|guest client disconnected( [(]sent [0-9]+, guest-cmds [0-9]+)?"
         + "|bluetoothd opened com[.]apple[.]uart[.]sk[.]bluetooth channel"
         + "|stage (peer accepted|HAL initialized|open cancelled|serial open|UART lookup|Skywalk lookup|command sent"
-        + "|H4 (offered|unavailable)|registry (ready|missing)|probe (device tree|serial|module|controller|transport|address|power) (hit|miss)|wake open"
+        + "|H4 (offered|callout|unavailable)|registry (ready|missing)|probe (device tree|serial|module|controller|transport|address|power) (hit|miss)|wake open"
+        + "|serial rate set|(match|property) (IOBluetoothHCIController|IOBluetoothHostController|IOBluetoothHCIControllerUSBTransport|IOBluetoothHostControllerUSBTransport|IOBluetoothHostControllerTransport|IOBluetoothHostControllerUARTTransport|IOSerialBSDClient|transport-encoding|transport-speed) (hit|miss)"
         + "|guest reset complete|version read|LE scan requested|LE advertisement|LE connected|Classic inquiry requested"
         + "|Classic inquiry result|Classic connected|Classic SSP complete|encrypted|disconnected|command threshold|transport error [0-9]+)))";
     private static final String WIFI = "ikernel: (FE Wi-Fi: ((connect|probe) failed errno [0-9]+|peer rejected|handoff failed|invalid request|no join requested|join queued|guest start (with|without) lease|session retained on guest leave|join unavailable|control unavailable"
@@ -51,16 +53,24 @@ final class Stage implements AutoCloseable {
         + "|wifi: guest leave req=(22|29) bytes=[0-9]+|wifi control: power [01]|net uplink: refusing malformed table208 command"
         + "|net uplink: (published )?primary=(none|wifi|cellular|wlan[0-9]+|rmnet_data[0-9]+)( nameservers=[0-9]+)?"
         + "|wifi control: (join done: associated|DHCP acquisition failed|DHCP lease( refused| [0-9]+s(, renew [0-9]+s, rebind [0-9]+s)?)|leave|supplicant died|link down( [(](reason [0-9]+|no carrier)[)])?|join failed(: status [0-9]+ code [0-9]+)?|join could not start(: errno [0-9]+)?|join: no result in [0-9]+ s))";
-    // Restrict matches to process lifecycle records. Skip request URLs, account
+    // Restrict matches to process lifecycle and fixed DNS results. Skip request URLs, account
     // fields, search strings and any free-form service output.
     private static final String STORE_PROCESS = "(/System/Applications/App Store[.]app/Contents/MacOS/App Store"
         + "|/(System/Library/[A-Za-z0-9_./-]+/|usr/libexec/)(commerce|appstoreagent|storekitagent|appstorecomponentsd|nsurlsessiond|idroid-dns))";
     private static final String STORE = "ikernel: (enter_image pid [0-9]+ " + STORE_PROCESS
+        + "|Mac DNS: (answer|negative|unavailable|TCP retry|TCP answer|TCP negative|TCP unavailable)"
         + "|pid [0-9]+ [(]" + STORE_PROCESS + "[)] exits, status (0x[0-9a-f]+|[0-9]+)"
         + "|guest (fault|breakpoint [(]brk[)]) [(]" + STORE_PROCESS + " pid [0-9]+[)]: signal [0-9]+)";
     private static final String INPUT = TOUCH + "|ikernel: (input: first (touch frame from /dev/input/event[0-9]+ sent to guest( us [0-9]+)?|contact detected on /dev/input/event[0-9]+( via slot query)?)"
         + "|input: touchscreen reconnected on /dev/input/event[0-9]+|input: released silent touchscreen on (wake|guest ready)"
         + "|input /dev/input/event[0-9]+ is gone|pen: first pointer frame sent to guest)";
+    private static final String MOTION = "ikernel: FE motion (drag|scroll) (swap|kms|swap-to-kms)"
+        + " n=[0-9]+ total=[0-9]+ sum_us=[0-9]+ us p50=[0-9]+ p95=[0-9]+ p99=[0-9]+ max=[0-9]+( fps_x100=[0-9]+)?";
+    private static final String LAUNCH = "ikernel: (FE launch pid [0-9]+ setup_us=-?[0-9]+ cpu_us=-?[0-9]+ hint=(restored|skipped|changed|failed)"
+        + "|jetsam: batch recovered after [0-9]+, available [0-9]+ kB"
+        + "|guest reboot requested by pid 1, flags (0x[0-9a-f]+|0): ending guest session)";
+    private static final String LOAD = "ikernel: FE load us=[0-9]+ input=(drag|scroll|other) cpu_permille=-?[0-9]+"
+        + " used_mib=-?[0-9]+ case_dc=-?[0-9]+ cell_dc=-?[0-9]+ soc_dc=-?[0-9]+";
     private static final String ROOT =
         "set -eu\numask 077\n[ \"$(id -u)\" = 0 ] || { echo 'Temporary root required'; exit 2; }\n"
         + "[ \"$(getprop ro.product.model):$(getprop ro.product.device)\" = SM-X520:gts10fewifi ] || exit 2\n"
@@ -90,7 +100,7 @@ final class Stage implements AutoCloseable {
     Stage(String apk, boolean rollback, Consumer<String> report) throws IOException {
         this.rollback = rollback;
         list = rollback ? FE7_LIST : Pins.LIST;
-        version = rollback ? "0.1.125-fe7" : "0.1.125-fe15";
+        version = rollback ? "0.1.125-fe7" : "0.1.125-fe16";
         owner = "[ ! -L .fe-owner ] && [ \"$(cat .fe-owner)\" = " + list
             + " ] || { echo 'Existing OneiOS stage left untouched'; exit 2; }\n";
         this.report = report;
@@ -186,12 +196,12 @@ final class Stage implements AutoCloseable {
     // The existing installer replaces runtime/ only. Never remove the guest or scratch directory.
     private String upgrade(String priorList) {
         if (priorList.equals(list)) return "";
-        boolean current = priorList.equals(Pins.LIST);
-        String undoJobs = rollback && (current || priorList.equals(FE11_LIST) || priorList.equals(FE12_LIST)
+        boolean storefront = priorList.equals(Pins.LIST) || priorList.equals(FE15_LIST);
+        String undoJobs = rollback && (storefront || priorList.equals(FE11_LIST) || priorList.equals(FE12_LIST)
                 || priorList.equals(FE13_LIST) || priorList.equals(FE14_LIST))
             ? "[ ! -L runtime/bin ] && [ ! -L runtime/bin/oneios-tool ] && [ ! -L ikernel-macos-root ] || exit 2\n"
                 + "if [ -f ikernel-macos-root/sbin/launchd ]; then\n"
-                + (current ? " ./runtime/bin/oneios-tool fwprep fe-mac-jobs ikernel-macos-root --disable-storefront\n" : "")
+                + (storefront ? " ./runtime/bin/oneios-tool fwprep fe-mac-jobs ikernel-macos-root --disable-storefront\n" : "")
                 + " ./runtime/bin/oneios-tool fwprep fe-mac-jobs ikernel-macos-root --disable-bluetooth\nfi\n"
             : "";
         return "if [ -f .fe-owner ] && [ ! -L .fe-owner ] && [ \"$(cat .fe-owner)\" = " + priorList
@@ -211,10 +221,10 @@ final class Stage implements AutoCloseable {
         String fresh = "if [ ! -e \"$s\" ] && [ ! -L \"$s\" ]; then\n"
                 + " if pidof xnuhost ikernel >/dev/null; then exit 2; fi\n"
                 + " mkdir -m 700 \"$s\"\n" + ENTER + " echo " + list + " > .fe-owner\nfi\n";
-        String migrate = rollback ? upgrade(Pins.LIST) + upgrade(FE8_LIST) + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST) + upgrade(FE12_LIST) + upgrade(FE13_LIST) + upgrade(FE14_LIST)
+        String migrate = rollback ? upgrade(Pins.LIST) + upgrade(FE8_LIST) + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST) + upgrade(FE12_LIST) + upgrade(FE13_LIST) + upgrade(FE14_LIST) + upgrade(FE15_LIST)
                 : upgrade(FE2_LIST) + upgrade(FE3_LIST) + upgrade(FE4_LIST) + upgrade(FE5_LIST)
                 + upgrade(FE6_PREVIEW_LIST) + upgrade(FE6_LIST) + upgrade(FE7_LIST) + upgrade(FE8_LIST)
-                + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST) + upgrade(FE12_LIST) + upgrade(FE13_LIST) + upgrade(FE14_LIST);
+                + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST) + upgrade(FE12_LIST) + upgrade(FE13_LIST) + upgrade(FE14_LIST) + upgrade(FE15_LIST);
         String status = run(ROOT + (rollback ? "" : fresh) + ENTER + IDLE + migrate + owner
                 + "if [ -e .fe-installed ]; then echo '@@INSTALLED'; fi\necho '@@STAGE'",
             "@@STAGE");
@@ -284,10 +294,10 @@ final class Stage implements AutoCloseable {
         // The helper must already hold its evdev queue during this Android
         // gesture. Only the aggregate baseline is written to the private stage.
         String sample = checked + checkedInput()
-            + "[ ! -L .fe15-touch ] && [ ! -d .fe15-touch ] || exit 2\n"
-            + "tmp=$(mktemp .fe15-touch.XXXXXX)\ntrap 'rm -f \"$tmp\"' EXIT\n"
+            + "[ ! -L .fe16-touch ] && [ ! -d .fe16-touch ] || exit 2\n"
+            + "tmp=$(mktemp .fe16-touch.XXXXXX)\ntrap 'rm -f \"$tmp\"' EXIT\n"
             + "echo '" + TOUCH_PROMPT + "'\n./runtime/bin/xnuhost --fe-touch-sample > \"$tmp\"\n"
-            + "mv -f \"$tmp\" .fe15-touch\ntrap - EXIT\necho @@TOUCH";
+            + "mv -f \"$tmp\" .fe16-touch\ntrap - EXIT\necho @@TOUCH";
         // The helper holds the touchscreen open until the native reader starts.
         // Its only credential input is stdin. The socket holds no data on disk.
         String serve = checked + "if [ -S .fe-wifi-once ] && [ ! -L .fe-wifi-once ]; then unlink .fe-wifi-once; fi\n"
@@ -328,6 +338,9 @@ final class Stage implements AutoCloseable {
             + " events 'Bluetooth daemon and HCI' '" + BT + "'\n"
             + " events 'Finger touch and pen' '" + INPUT + "'\n"
             + " events 'App Store and system services' '" + STORE + "'\n"
+            + " events 'Finger motion timing' '" + MOTION + "'\n"
+            + " events 'Launch, memory recovery and shutdown' '" + LAUNCH + "'\n"
+            + " events 'CPU, RAM and temperatures' '" + LOAD + "'\n"
             + " events 'Thermal protection' 'thermal: (BATTERY SAFEGUARD|off [(]no readable thermal sensors[)]"
             + "|[a-z]+( [(]by [a-zA-Z ]+[)])?: case [-0-9.C ]+, SoC [-0-9.C ]+ [(][a-zA-Z0-9_.-]+[)], battery (-|-?[0-9]+[.][0-9] C))'\n";
     }
@@ -349,8 +362,8 @@ final class Stage implements AutoCloseable {
                 + "echo 'Android at report time'\ngetenforce || true\n"
                 + checkedInput()
                 + "./runtime/bin/xnuhost --fe-touch-state | LC_ALL=C grep -oE '" + TOUCH + "' | head -n 1\n"
-                + "if [ -f .fe15-touch ] && [ ! -L .fe15-touch ]; then echo 'Last switch attempt in One UI'; "
-                + "LC_ALL=C grep -oE '" + TOUCH + "' .fe15-touch | head -n 2; fi\n"
+                + "if [ -f .fe16-touch ] && [ ! -L .fe16-touch ]; then echo 'Last switch attempt in One UI'; "
+                + "LC_ALL=C grep -oE '" + TOUCH + "' .fe16-touch | head -n 2; fi\n"
                 + "f=session/xnuhost.log\nif [ -f \"$f\" ] && [ ! -L \"$f\" ]; then\n"
                 + " echo 'Guest display at startup'\n"
                 + " head -c 4194304 \"$f\" | LC_ALL=C tr -d '\\000' | LC_ALL=C grep -oE 'RB_DISABLE_GPU=[01]' | head -n 1\n"

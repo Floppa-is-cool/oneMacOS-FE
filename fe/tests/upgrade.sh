@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Run in the source root with trusted FE 14 and FE 15 APKs and the generated FE 15 Pins.java.
+# Run in the source root with trusted FE 15 and FE 16 APKs and the generated FE 16 Pins.java.
 set -eu
 prior=$(realpath "$1")
 next=$(realpath "$2")
@@ -41,4 +41,4 @@ touch .fe-installed
 sh ../../restore.sh >/dev/null
 test "$(cat ikernel-macos-root/guest-data)" = keep
 test "$(cat .fe-owner)" = "$(sha256sum ../fe7/runtime.sha256 | cut -d' ' -f1)"
-echo 'FE 14 migration and FE 15 to FE 7 marker rollback verified. Modified config refused. Guest sentinel preserved.'
+echo 'FE 15 migration and FE 16 to FE 7 marker rollback verified. Modified config refused. Guest sentinel preserved.'

@@ -120,7 +120,7 @@ public final class Preflight extends Activity {
     }
 
     private String report() {
-        return device + "\nFE15 · Android " + Build.VERSION.RELEASE + " · " + Build.DISPLAY
+        return device + "\nFE16 · Android " + Build.VERSION.RELEASE + " · " + Build.DISPLAY
             + " · security patch " + Build.VERSION.SECURITY_PATCH + "\n" + space + "\n" + status + "\n" + history;
     }
 
@@ -146,7 +146,7 @@ public final class Preflight extends Activity {
 
     private void restoreRuntime() {
         new AlertDialog.Builder(this).setTitle("Restore FE 7 runtime?")
-            .setMessage("This replaces the runtime and removes the FE Bluetooth job if installed. "
+            .setMessage("This replaces the runtime and removes any Bluetooth and CommerceKit jobs added by FE. "
                 + "It keeps your guest, downloads and logs. "
                 + "Wait for confirmation before opening the original FE 7 app.")
             .setNegativeButton("Cancel", null)
