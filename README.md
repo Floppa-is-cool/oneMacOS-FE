@@ -1,6 +1,8 @@
 # OneMacOS-FE
 
-The [FE 11 source candidate](fe/FE11.md) targets the four FE 10 failures. It has not been booted on a tablet. No FE 11 APK is included.
+**FE14 Test by Mayo is experimental and unbooted on SM-X520.** [Installation, testing and recovery](fe/FE14.md) · [APK and checksums](https://github.com/Floppa-is-cool/oneMacOS-FE/tree/downloads/fe14) · [Build guide](fe/FE14-build.md)
+
+This branch addresses the recent report of Wi-Fi dropping, Bluetooth failing and finger touch disappearing. All three still require tablet verification. FE14 installs alongside FE13 with a separate test key. The controllers share a runtime. Use only one at a time and preserve your existing guest.
 
 **Experimental macOS 27.2.1 on the Galaxy Tab S10 FE Wi-Fi (SM-X520).** The APK handles setup, graphics checks, Apple downloads and a manually confirmed takeover on the tablet. No computer or ADB is needed. You must already have temporary root and a compatible root manager.
 

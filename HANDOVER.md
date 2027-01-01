@@ -1,5 +1,11 @@
 # OneMacOS-FE handover
 
+## FE14 trial
+
+The last report described a Wi-Fi drop, no Bluetooth and no finger input. FE13 is the assumed version. Use the [FE14 tablet checklist](fe/FE14.md) to compare a transient carrier reading with a real loss, follow Bluetooth from the Mac daemon to HCI events and locate missing touches between evdev and the Mac queue. Keep prior reports until the comparison is complete.
+
+The [source and build instructions](fe/FE14-build.md) recover FE13 from the ordered patches on FE10. FE14 retains the earlier guest, stock Samsung Vulkan, Reims and recovery scripts. No SM-X520 boot, radio test or frame-rate measurement has taken place on FE14. The older reports below describe earlier builds.
+
 ## FE 11 development
 
 Start with the [changes, build inputs and test plan](fe/FE11.md). The candidate is based on the FE 10 tag. The observations below describe the last tablet run. No SM-X520 boot has verified the changes yet.
