@@ -1942,6 +1942,15 @@ impl Host {
                         v.clear();
                         v
                     }
+                    // The connection's response was sent before this request
+                    // arrived. Lend its empty allocation to just this waiter.
+                    // Keep nonempty outputs intact on abort, and never pin a
+                    // large scratch buffer behind a pending compile.
+                    Cow::Borrowed(_) => reply_out
+                        .as_deref_mut()
+                        .filter(|out| out.is_empty() && out.capacity() <= 4096)
+                        .map(std::mem::take)
+                        .unwrap_or_default(),
                     _ => Vec::new(),
                 };
                 let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3075,7 +3084,9 @@ impl Host {
                         let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
                         let hit = match st.refused_pipelines.get(&rk) {
                             Some(rp_entry) if rp_entry.at.elapsed() < K_REFUSAL_CACHE_TTL => {
-                                Some(rp_entry.reply.clone())
+                                struct_out.clear();
+                                struct_out.extend_from_slice(&rp_entry.reply);
+                                Some(struct_out.len())
                             }
                             Some(_) => {
                                 st.refused_pipelines.remove(&rk);
@@ -3090,19 +3101,17 @@ impl Host {
                         }
                         hit
                     };
-                    if let Some(mut cached) = cached {
-                        if cached.len() >= SIZEOF_RgfxPipelineReflection {
+                    if let Some(len) = cached {
+                        if len >= SIZEOF_RgfxPipelineReflection {
                             let seqno = {
                                 let mut posting = self.post_lock.lock().unwrap_or_else(|e| e.into_inner());
                                 posting.seqno += 1;
                                 posting.seqno
                             };
-                            set(&mut cached, RgfxMsgHeader_seqno, seqno);
-                            set(&mut cached, RgfxPipelineReflection_obj_id, obj_id);
+                            set(struct_out, RgfxMsgHeader_seqno, seqno);
+                            set(struct_out, RgfxPipelineReflection_obj_id, obj_id);
                             rp.out[0] = seqno;
-                            let n = cached.len().min(rq.struct_out_max.min(K_LIFECYCLE_REPLY_MAX as u64) as usize);
-                            struct_out.clear();
-                            struct_out.extend_from_slice(&cached[..n]);
+                            struct_out.truncate(rq.struct_out_max.min(K_LIFECYCLE_REPLY_MAX as u64) as usize);
                             return K_IO_RETURN_SUCCESS;
                         }
                     }
@@ -3147,10 +3156,13 @@ impl Host {
                 {
                     return K_IO_RETURN_TIMEOUT;
                 }
-                let mut reply = Vec::new();
+                // The completion hands its Vec back to the connection.
+                // Cache/inspect the complete response before truncating.
+                struct_out.clear();
                 let mut seqno = 0u64;
                 let r =
-                    self.post_with_closed(struct_in, reply_type, Some(&mut reply), Some(&mut seqno), gone, &c.closed);
+                    self.post_with_closed(struct_in, reply_type, Some(struct_out), Some(&mut seqno), gone, &c.closed);
+                let reply = &*struct_out;
                 let closed_since = c.closed.load(Ordering::Acquire);
                 if rgfx_submit_destroys_behind(type_, true, r == K_IO_RETURN_ABORTED, closed_since) {
                     self.post_fire(object_destroy(obj_id));
@@ -3159,7 +3171,7 @@ impl Host {
                     && r == K_IO_RETURN_SUCCESS
                     && reply.len() >= SIZEOF_RgfxPipelineReflection
                 {
-                    let status = get32(&reply, RgfxPipelineReflection_status);
+                    let status = get32(reply, RgfxPipelineReflection_status);
                     if status != RGFX_PIPELINE_OK {
                         self.pipeline_refused(&c.name, type_, struct_in, status);
                         if let Some(rk) = refusal_key {
@@ -3181,8 +3193,8 @@ impl Host {
                 if type_ == RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN
                     && struct_in.len() == SIZEOF_RgfxHeapTextureSizeAndAlign
                     && reply.len() >= SIZEOF_RgfxSizeAndAlign
-                    && get32(&reply, RgfxMsgHeader_type) == RGFX_EVT_SIZE_AND_ALIGN
-                    && get32(&reply, RgfxSizeAndAlign_status) == RGFX_STATUS_OK
+                    && get32(reply, RgfxMsgHeader_type) == RGFX_EVT_SIZE_AND_ALIGN
+                    && get32(reply, RgfxSizeAndAlign_status) == RGFX_STATUS_OK
                 {
                     let mut ans: SizeAnsBytes = reply[..SIZEOF_RgfxSizeAndAlign].try_into().unwrap();
                     set(&mut ans, RgfxMsgHeader_seqno, 0);
@@ -3190,9 +3202,7 @@ impl Host {
                     self.store_size_cache(key, ans);
                 }
                 rp.out[0] = seqno;
-                let n = reply.len().min(rq.struct_out_max.min(K_LIFECYCLE_REPLY_MAX as u64) as usize);
-                struct_out.clear();
-                struct_out.extend_from_slice(&reply[..n]);
+                struct_out.truncate(rq.struct_out_max.min(K_LIFECYCLE_REPLY_MAX as u64) as usize);
                 K_IO_RETURN_SUCCESS
             }
             kRgfxAccelMethodSubmitBatch => {
@@ -6041,6 +6051,18 @@ mod tests {
         let (rp2, out2, _) = h.rpc(client_fd.as_raw_fd(), &rq, &p_msg);
         assert_eq!(rp2.result, K_IO_RETURN_SUCCESS);
         assert_eq!(get(&out2, RgfxPipelineReflection_obj_id), (ctx << RGFX_CONTEXT_OBJ_ID_SHIFT) | 11);
+        assert_eq!(posts.load(Ordering::SeqCst), 3);
+
+        // A short hit must not truncate the cache or leak a prior object's id.
+        let short = gpulink::Request { struct_out_max: 8, ..rq };
+        let (_, prefix, _) = h.rpc(client_fd.as_raw_fd(), &short, &p_msg);
+        assert_eq!(prefix, out2[..8]);
+        let fresh = (ctx << RGFX_CONTEXT_OBJ_ID_SHIFT) | 12;
+        p_msg[16..24].copy_from_slice(&fresh.to_le_bytes());
+        let (rp3, out3, _) = h.rpc(client_fd.as_raw_fd(), &rq, &p_msg);
+        assert_eq!(get(&out3, RgfxPipelineReflection_obj_id), fresh);
+        assert_eq!(get(&out3, RgfxMsgHeader_seqno), rp3.out[0]);
+        assert!(rp3.out[0] > rp2.out[0]);
         assert_eq!(posts.load(Ordering::SeqCst), 3);
 
         drop(client_fd);
