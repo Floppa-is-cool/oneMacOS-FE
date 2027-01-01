@@ -2511,8 +2511,18 @@ struct Victim {
     tier: c_int,
     busy: bool,
     band: i16,
+    suspended_at: i64,
+    desktop: bool,
     slot: usize,
     path: [u8; 512],
+}
+
+// On Mac, WallpaperAgent keeps the image and aerials providers attached to
+// the desktop. Wallpaper.appex itself is a Settings pane. Never infer that
+// a pane is suspended merely because System Settings has exited.
+fn desktop_provider(path: &[u8]) -> bool {
+    let Some(relative) = path.strip_prefix(b"/System/Library/ExtensionKit/Extensions/") else { return false };
+    relative.starts_with(b"WallpaperAerialsExtension.appex/") || relative.starts_with(b"WallpaperImageExtension.appex/")
 }
 
 fn reclaim_band(p: &Proc) -> i16 {
@@ -2530,9 +2540,10 @@ fn reclaim_band(p: &Proc) -> i16 {
 }
 
 fn order_victims(victims: &mut [Victim]) {
-    // The pressure path must not allocate a sort buffer. Preserve the old
-    // table order on ties and keep WebKit and daemon eligibility unchanged.
-    victims.sort_unstable_by_key(|v| (v.tier, v.busy, v.band, v.slot));
+    // Break Mac interactive ties by preferring suspended work (oldest
+    // first), then the other panes, then live desktop providers. Keep all
+    // guest bands, tiers and emergency eligibility. No sort buffer.
+    victims.sort_unstable_by_key(|v| (v.tier, v.busy, v.band, v.suspended_at == 0, v.suspended_at, v.desktop, v.slot));
 }
 
 #[derive(Clone, Copy)]
@@ -2670,6 +2681,36 @@ fn pressure_tier_for(path: &[u8], severe: bool, reserve_at_risk: bool, mac: bool
     .then_some(1)
 }
 
+const SHED_PCT: c_long = 12;
+
+// MemTotal and MemAvailable are at the top of Linux /proc/meminfo. Only
+// trust complete lines on a short read. No C FILE lock or heap allocation
+// while launchd forks, or while checking pressure between deliveries.
+fn host_memory() -> Option<(c_long, c_long)> {
+    use std::io::Read;
+    let mut buf = [0; 512];
+    let n = std::fs::File::open("/proc/meminfo").ok()?.read(&mut buf).ok()?;
+    meminfo_sample(&buf[..n])
+}
+
+fn meminfo_sample(info: &[u8]) -> Option<(c_long, c_long)> {
+    let mut total = 0;
+    for bytes in info.split_inclusive(|&b| b == b'\n') {
+        let line = bytes.strip_suffix(b"\n")?;
+        if let Some(kb) = parse_meminfo_kb(line, b"MemTotal:") {
+            total = kb;
+        } else if let Some(kb) = parse_meminfo_kb(line, b"MemAvailable:") {
+            return (total > 0 && kb <= total).then_some((total, kb));
+        }
+    }
+    None
+}
+
+fn resume_batch(total: c_long, available: c_long, tier: c_int, reserve: u64) -> bool {
+    available.saturating_mul(100) / total < SHED_PCT
+        && (tier == 0 || (available as u64).saturating_mul(1024) <= reserve)
+}
+
 fn shed_under_pressure() {
     let now = steady_now_ns();
     // Claim this second's look only when actually taking it: poll_children runs on every
@@ -2683,29 +2724,8 @@ fn shed_under_pressure() {
         return;
     }
 
-    let mut total_kb: c_long = 0;
-    let mut avail_kb: c_long = -1;
-    // Avoid holding the C FILE lock while launchd forks a child.
-    if let Ok(info) = std::fs::read("/proc/meminfo") {
-        for bytes in info.split(|b| *b == 10) {
-            if let Some(v) = parse_meminfo_kb(bytes, b"MemTotal:") {
-                total_kb = v;
-            } else if let Some(v) = parse_meminfo_kb(bytes, b"MemAvailable:") {
-                avail_kb = v;
-                break;
-            }
-        }
-    }
-    if total_kb <= 0 || avail_kb < 0 {
-        return;
-    }
-    let mut pct = avail_kb * 100 / total_kb;
-    if pct < 0 {
-        pct = 0;
-    }
-    if pct > 100 {
-        pct = 100;
-    }
+    let Some((total_kb, mut avail_kb)) = host_memory() else { return };
+    let pct = avail_kb.saturating_mul(100) / total_kb;
     let t = table_ptr();
     // SAFETY: t is the live shared process table.
     unsafe { (*t).mem_level.store(pct as i32, Ordering::SeqCst) };
@@ -2729,11 +2749,13 @@ fn shed_under_pressure() {
         retention::shed(now, total_kb, pct);
         memory::reap_idle(now)
     }
-    if pct >= 12 {
+    if pct >= SHED_PCT {
         return;
     }
     let severe = pct < 6;
-    let reserve_at_risk = (avail_kb as u64).saturating_mul(1024) <= vm::return_reserve();
+    let reserve = vm::return_reserve();
+    let reserve_at_risk = (avail_kb as u64).saturating_mul(1024) <= reserve;
+    let mac_batch = !severe && loader::is_macos();
 
     t_victims.with(|cell| {
         let mut victims = cell.borrow_mut();
@@ -2748,12 +2770,15 @@ fn shed_under_pressure() {
                 }
                 let gp = cbuf(&(*p).path).to_bytes();
                 let Some(tier) = pressure_tier(gp, severe, reserve_at_risk) else { continue };
+                let interactive = mac_batch && tier == 2;
                 let mut v = Victim {
                     pid: (*p).pid,
                     host: (*p).host_pid,
                     tier,
                     busy: (*p).dirty.busy(now),
                     band: reclaim_band(&*p),
+                    suspended_at: if interactive { (*p).held_since.load(Ordering::Acquire) } else { 0 },
+                    desktop: interactive && desktop_provider(gp),
                     slot: k,
                     path: [0; 512],
                 };
@@ -2765,6 +2790,7 @@ fn shed_under_pressure() {
         // A delayed scan can overlap the next second, so guard the table too.
         let budget = if severe { 16 } else { 8 };
         let mut killed = 0;
+        let mut recheck = false;
         order_victims(&mut victims);
         let mut history = SHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for (tier, fallback) in [(0, false), (0, true), (1, false), (1, true), (2, false), (2, true)] {
@@ -2785,10 +2811,26 @@ fn shed_under_pressure() {
                 if history.pass(key, now, severe, reserve_at_risk) != Some(fallback) {
                     continue;
                 }
+                // A kill is asynchronous. Count only observed recovery and
+                // never wait for a victim or assume that its RSS was freed.
+                // A failed refresh retains the last valid measurement.
+                if std::mem::take(&mut recheck) {
+                    if let Some((total, fresh)) = host_memory() {
+                        if total == total_kb {
+                            avail_kb = fresh;
+                        }
+                    }
+                }
+                if mac_batch && !resume_batch(total_kb, avail_kb, tier, reserve) {
+                    logf!("ikernel: jetsam: batch recovered after %d, available %ld kB", killed, avail_kb);
+                    return;
+                }
                 // The task can have gained foreground priority or exec'd a new
                 // program since the snapshot. Recheck under the delivery lock.
                 if send_kill_if(v.pid, Some(v.host), KillRequest::jetsam(), |p| {
-                    (v.busy || !p.dirty.busy(now))
+                    p.kill_request.sender == 0
+                        && (v.suspended_at == 0 || p.held_since.load(Ordering::Acquire) == v.suspended_at)
+                        && (v.busy || !p.dirty.busy(now))
                         && reclaim_band(p) <= v.band
                         && cbuf(&p.path) == cbuf(&v.path)
                         && pressure_tier(cbuf(&p.path).to_bytes(), severe, reserve_at_risk) == Some(v.tier)
@@ -2798,9 +2840,9 @@ fn shed_under_pressure() {
                     continue;
                 }
                 killed += 1;
+                recheck = mac_batch;
                 history.record(key, now);
-                // SAFETY: t is the live shared process table.
-                let lvl = unsafe { (*t).mem_level.load(Ordering::SeqCst) };
+                let lvl = (avail_kb.saturating_mul(100) / total_kb) as i32;
                 logf!(
                     "ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)",
                     v.pid,
@@ -5289,12 +5331,74 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn macos_jetsam_rechecks_observed_pressure_before_spending_the_whole_batch() {
+        let total = 7839696;
+        let reserve = 1792 << 20;
+        for available in [546360, 793344] {
+            assert!(resume_batch(total, available, 2, reserve));
+        }
+        let recovered = (total * 12 + 99) / 100;
+        assert!(resume_batch(total, recovered - 1, 2, reserve));
+        assert!(!resume_batch(total, recovered, 2, reserve));
+        assert!(!resume_batch(total, recovered, 0, reserve));
+        // If a smaller One UI reserve recovers first, keep only tier zero.
+        assert!(resume_batch(total, 793344, 0, 640 << 20));
+        assert!(!resume_batch(total, 793344, 1, 640 << 20));
+        assert!(!resume_batch(total, 793344, 2, 640 << 20));
+        let raw = b"MemTotal: 7839696 kB\nMemFree: 1 kB\nMemAvailable: 793344 kB\n";
+        assert_eq!(meminfo_sample(raw), Some((total, 793344)));
+        assert_eq!(meminfo_sample(&raw[..raw.len() - 3]), None);
+        assert_eq!(meminfo_sample(b"MemAvailable: 123 kB\n"), None);
+        assert_eq!(meminfo_sample(b"MemTotal: 123 kB\nMemAvailable: 999 kB\n"), None);
+    }
+
+    #[test]
+    fn macos_jetsam_prefers_suspended_panes_then_keeps_the_desktop_last_on_ties() {
+        let victim = |slot, bundle: &str, suspended_at| {
+            let path = format!("/System/Library/ExtensionKit/Extensions/{bundle}.appex/Contents/MacOS/{bundle}");
+            let desktop = desktop_provider(path.as_bytes());
+            Victim {
+                pid: slot as i32,
+                host: 1,
+                tier: 2,
+                busy: false,
+                band: 30,
+                slot,
+                suspended_at,
+                desktop,
+                path: [0; 512],
+            }
+        };
+        let mut victims = [
+            victim(0, "WallpaperAerialsExtension", 0),
+            victim(1, "WallpaperImageExtension", 0),
+            victim(2, "Wallpaper", 0),
+            victim(3, "Bluetooth", 90),
+            victim(4, "DisplaysExt", 10),
+            victim(5, "VPN", 0),
+            Victim { band: 60, ..victim(6, "DesktopSettings", 1) },
+        ];
+        order_victims(&mut victims);
+        assert_eq!(victims.map(|v| v.slot), [4, 3, 2, 5, 0, 1, 6]);
+        assert!(!desktop_provider(b"/Applications/A.app/WallpaperImageExtension.appex/Contents/MacOS/Foo"));
+    }
+
+    #[test]
     fn jetsam_orders_idle_work_before_visible_scenes_within_each_tier() {
         // The S23 reports showed batches of eight in slot order, including
         // a live lock-screen poster. An active extension remains eligible
         // if there is nothing cheaper to shed. WebKit stays in the last tier.
-        let victim =
-            |slot, tier, band| Victim { pid: slot as i32, host: 1, tier, busy: false, band, slot, path: [0; 512] };
+        let victim = |slot, tier, band| Victim {
+            pid: slot as i32,
+            host: 1,
+            tier,
+            busy: false,
+            band,
+            slot,
+            suspended_at: 0,
+            desktop: false,
+            path: [0; 512],
+        };
         let mut victims = vec![victim(0, 0, 100), victim(1, 1, 0), victim(2, 0, 80)];
         victims.extend((3..11).rev().map(|slot| victim(slot, 0, 0)));
         victims.push(Victim { busy: true, ..victim(11, 0, 0) });

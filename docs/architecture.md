@@ -1,5 +1,7 @@
 # Architecture
 
+In [FE16](../fe/FE16-performance.md) iKernel checks available host memory again during non-emergency Mac reclamation. It can stop a batch when pressure recedes. The One UI return reserve and emergency thresholds remain in force.
+
 The [SM-X520 macOS trial](../fe/FE12.md) uses a local WebView for the switcher.
 The Android activity owns the setup state, safety checks, credentials and fixed root operations.
 
