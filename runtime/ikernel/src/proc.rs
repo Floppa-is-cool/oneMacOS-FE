@@ -1619,8 +1619,8 @@ pub fn dyld_info_of_pid(pid: i32) -> Option<(u64, u64)> {
 enum UiSchedTier {
     /// Compositor and `SpringBoard`: `nice -8`, `uclamp.min = 768` (75% utilization clamp -> Big/Prime cores).
     CompositorOrShell,
-    /// Foreground apps under `/Applications/` or `/var/containers/Bundle/Application/` (excluding `.appex` extensions):
-    /// `nice -4`, `uclamp.min = 512`.
+    /// Foreground app main programs, including Mac system apps and excluding embedded extensions:
+    /// `nice -4`. Newly classified Mac system apps retain their zero utilization floor.
     ForegroundApp,
     /// Heavy background wallpaper/poster extensions (`MercuryPosterExtension`, etc.) so they cannot starve compositing:
     /// `nice +4`, `uclamp.min = 0`.
@@ -1639,9 +1639,10 @@ impl UiSchedTier {
         }
     }
 
-    fn uclamp_min(self) -> u32 {
+    fn uclamp_min(self, path: &[u8]) -> u32 {
         match self {
             UiSchedTier::CompositorOrShell => 768,
+            UiSchedTier::ForegroundApp if threads::mac_app_main(path) => 0,
             UiSchedTier::ForegroundApp => 512,
             UiSchedTier::BackgroundPoster | UiSchedTier::Default => 0,
         }
@@ -1659,10 +1660,7 @@ fn classify_ui_sched_tier(path: &[u8]) -> UiSchedTier {
     if find(base, b"PosterExtension").is_some() || base == b"PosterBoard" {
         return UiSchedTier::BackgroundPoster;
     }
-    let is_app_bundle = path.starts_with(b"/Applications/")
-        || path.starts_with(b"/var/containers/Bundle/Application/")
-        || path.starts_with(b"/private/var/containers/Bundle/Application/");
-    if is_app_bundle && find(path, b".appex/").is_none() {
+    if threads::foreground_bundle(path) {
         return UiSchedTier::ForegroundApp;
     }
     UiSchedTier::Default
@@ -1694,11 +1692,11 @@ struct SchedReadback {
 static g_uclamp_denied: AtomicBool = AtomicBool::new(false);
 
 /// Whether a readback misses the tier: the policy must stay SCHED_OTHER and the nice must take; the uclamp
-/// only counts where this process may set it (`uclamp_here`).
-fn ui_sched_mismatch(got: SchedReadback, tier: UiSchedTier, uclamp_here: bool) -> bool {
+/// only counts where this process may set it.
+fn ui_sched_mismatch(got: SchedReadback, tier: UiSchedTier, requested_min: Option<u32>) -> bool {
     got.policy != crate::sys::SCHED_OTHER as u32
         || got.nice != tier.nice()
-        || (uclamp_here && got.util_min != tier.uclamp_min())
+        || requested_min.is_some_and(|min| got.util_min != min)
 }
 
 fn sched_log_once(flag: &AtomicU32) -> bool {
@@ -1750,7 +1748,7 @@ fn read_current_sched() -> Result<SchedReadback, c_int> {
 /// Applies the normal-CFS (`SCHED_OTHER`) nice + `uclamp.min` tier for `path` to the current process/thread, verifies
 /// `sched_setattr` / `nice` readback, and logs ONCE if `sched_setattr` fails with `errno` instead of silently ignoring.
 /// Never switches to realtime (`SCHED_FIFO`/`SCHED_RR`) so One UI's return path is always preserved.
-fn apply_ui_sched_tier(path: &[u8]) {
+fn apply_ui_sched_tier(path: &[u8]) -> Option<SchedReadback> {
     let tier = classify_ui_sched_tier(path);
     let base = match path.iter().rposition(|&b| b == b'/') {
         Some(slash) => &path[slash + 1..],
@@ -1772,7 +1770,7 @@ fn apply_ui_sched_tier(path: &[u8]) {
         runtime: 0,
         deadline: 0,
         period: 0,
-        util_min: tier.uclamp_min(),
+        util_min: tier.uclamp_min(path),
         util_max: 0,
     };
     // xnuhost drops CAP_SYS_NICE from the ikernel tree (realtime.rs: it bounds the realtime band), and this
@@ -1797,7 +1795,7 @@ fn apply_ui_sched_tier(path: &[u8]) {
             if sched_log_once(sched_setattr_log_flag()) {
                 logf!(
                     "ikernel: sched_setattr(uclamp.min=%u) refused for %s: errno %d (no CAP_SYS_NICE in the ikernel tree, by design): nice only here, xnuhost mirrors uclamp.min from nice",
-                    tier.uclamp_min() as c_uint,
+                    attr.util_min as c_uint,
                     name_cstr.as_ptr(),
                     err
                 );
@@ -1805,8 +1803,9 @@ fn apply_ui_sched_tier(path: &[u8]) {
         }
     }
     let uclamp_here = !g_uclamp_denied.load(Ordering::Relaxed);
-    if let Ok(got) = read_current_sched() {
-        let mismatch = ui_sched_mismatch(got, tier, uclamp_here);
+    let result = read_current_sched().ok();
+    if let Some(got) = result {
+        let mismatch = ui_sched_mismatch(got, tier, uclamp_here.then_some(attr.util_min));
         if (mismatch || tier == UiSchedTier::CompositorOrShell) && sched_log_once(sched_readback_log_flag()) {
             logf!(
                 "ikernel: ui sched %s: policy=%u nice=%d (want %d) uclamp.min=%u (want %u)",
@@ -1815,10 +1814,49 @@ fn apply_ui_sched_tier(path: &[u8]) {
                 got.nice,
                 tier.nice(),
                 got.util_min as c_uint,
-                tier.uclamp_min() as c_uint
+                attr.util_min as c_uint
             );
         }
     }
+    result
+}
+
+/// Only wrap the single-threaded, synchronous part of exec. No child thread, suspended
+/// launch or guest code can extend this hint. The compositor retains higher priority.
+fn map_with_launch_hint<T>(
+    baseline: Option<SchedReadback>,
+    map: impl FnOnce() -> T,
+    mut set_nice: impl FnMut(c_int) -> bool,
+    readback: impl FnOnce() -> Option<SchedReadback>,
+) -> (T, &'static CStr) {
+    const HINT: c_int = -6;
+    let app = UiSchedTier::ForegroundApp;
+    if !baseline.is_some_and(|s| !ui_sched_mismatch(s, app, None)) || !set_nice(HINT) {
+        return (map(), c"skipped");
+    }
+    let mapped = map();
+    // Keep an intervening scheduler decision. If readback failed, still give the hint back.
+    let status = if readback().is_some_and(|s| s.policy != crate::sys::SCHED_OTHER as u32 || s.nice != HINT) {
+        c"changed"
+    } else if set_nice(app.nice()) {
+        c"restored"
+    } else {
+        c"failed"
+    };
+    (mapped, status)
+}
+
+fn launch_clock_us(clock: libc::clockid_t) -> Option<c_long> {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: the kernel writes one timespec to local storage.
+    if unsafe { libc::clock_gettime(clock, &mut ts) } != 0 {
+        return None;
+    }
+    Some(ts.tv_sec as c_long * 1_000_000 + ts.tv_nsec as c_long / 1_000)
+}
+
+fn launch_elapsed_us(start: Option<c_long>, clock: libc::clockid_t) -> c_long {
+    start.zip(launch_clock_us(clock)).map_or(-1, |(a, b)| b - a)
 }
 
 // ChronoKit's SwiftUI setup (24B156 and 24C69) and CopresenceCore's display
@@ -2174,8 +2212,10 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
         }
         log_program(base_cstr);
     }
+    let app_launch = threads::mac_app_main(path_cstr.to_bytes())
+        .then(|| (launch_clock_us(libc::CLOCK_MONOTONIC), launch_clock_us(libc::CLOCK_THREAD_CPUTIME_ID)));
     threads::select_process_tier(path_cstr.to_bytes());
-    apply_ui_sched_tier(path_cstr.to_bytes());
+    let sched = apply_ui_sched_tier(path_cstr.to_bytes());
 
     // SAFETY: fcntl(0, F_GETFD) has no preconditions.
     let fd0_open = unsafe { libc::fcntl(0, libc::F_GETFD) >= 0 };
@@ -2183,10 +2223,18 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     crate::sysv_shm::release(self_pid());
     iosurface::reset();
     gpu::reset();
-    loader::reset_and_map_shared_cache(loader::shared_cache_dir());
-    commpage::install();
     let mut exe = loader::Image::default();
-    let e = loader::map_executable(path_cstr, &mut exe);
+    let (e, hint) = map_with_launch_hint(
+        app_launch.and(sched),
+        || {
+            loader::reset_and_map_shared_cache(loader::shared_cache_dir());
+            commpage::install();
+            loader::map_executable(path_cstr, &mut exe)
+        },
+        // SAFETY: setpriority affects only the calling thread, with no scheduler policy change.
+        |nice| unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) == 0 },
+        || read_current_sched().ok(),
+    );
     if e != 0 {
         logf!("ikernel: cannot load %s: errno %d", path_cstr.as_ptr(), e);
         on_exit(127 << 8);
@@ -2255,6 +2303,16 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     }
     set_dyld_info(dyld.all_image_info);
     crate::home_cores::on_exec(path_cstr.to_bytes());
+    if let Some((wall, cpu)) = app_launch {
+        ilog!(
+            kLaunch,
+            "ikernel: FE launch pid %d setup_us=%ld cpu_us=%ld hint=%s",
+            self_pid(),
+            launch_elapsed_us(wall, libc::CLOCK_MONOTONIC),
+            launch_elapsed_us(cpu, libc::CLOCK_THREAD_CPUTIME_ID),
+            hint.as_ptr()
+        );
+    }
 
     // posix_spawn with START_SUSPENDED: hold until task_resume/pid_resume.
     loop {
@@ -6240,11 +6298,11 @@ pub(crate) mod tests {
         let tier = UiSchedTier::CompositorOrShell;
         let other = crate::sys::SCHED_OTHER as u32;
         let nice_only = SchedReadback { policy: other, nice: -8, util_min: 0 };
-        assert!(!ui_sched_mismatch(nice_only, tier, false), "no CAP_SYS_NICE: nice took, xnuhost mirrors uclamp");
-        assert!(ui_sched_mismatch(nice_only, tier, true));
-        assert!(!ui_sched_mismatch(SchedReadback { policy: other, nice: -8, util_min: 768 }, tier, true));
-        assert!(ui_sched_mismatch(SchedReadback { policy: other, nice: 0, util_min: 0 }, tier, false), "nice failed");
-        assert!(ui_sched_mismatch(SchedReadback { policy: 1, nice: -8, util_min: 0 }, tier, false), "never realtime");
+        assert!(!ui_sched_mismatch(nice_only, tier, None), "no CAP_SYS_NICE: nice took, xnuhost mirrors uclamp");
+        assert!(ui_sched_mismatch(nice_only, tier, Some(768)));
+        assert!(!ui_sched_mismatch(SchedReadback { policy: other, nice: -8, util_min: 768 }, tier, Some(768)));
+        assert!(ui_sched_mismatch(SchedReadback { policy: other, nice: 0, util_min: 0 }, tier, None), "nice failed");
+        assert!(ui_sched_mismatch(SchedReadback { policy: 1, nice: -8, util_min: 0 }, tier, None), "never realtime");
     }
 
     #[test]
@@ -7050,6 +7108,77 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn macos_launch_hint_is_scoped_to_mapping_even_on_error() {
+        let app = SchedReadback { policy: crate::sys::SCHED_OTHER as u32, nice: -4, util_min: 0 };
+        let hinted = SchedReadback { nice: -6, ..app };
+        for (initial, after, denied, expected, writes) in [
+            (None, None, false, c"skipped", vec![]),
+            (Some(SchedReadback { nice: 0, ..app }), None, false, c"skipped", vec![]),
+            (Some(SchedReadback { policy: 1, ..app }), None, false, c"skipped", vec![]),
+            (Some(app), None, true, c"skipped", vec![-6]),
+            (Some(app), Some(hinted), false, c"restored", vec![-6, -4]),
+            (Some(app), None, false, c"restored", vec![-6, -4]),
+            (Some(app), Some(app), false, c"changed", vec![-6]),
+        ] {
+            let mut observed = vec![];
+            let (err, status) = map_with_launch_hint(
+                initial,
+                || libc::ENOENT,
+                |nice| {
+                    observed.push(nice);
+                    !denied
+                },
+                || after,
+            );
+            assert_eq!(err, libc::ENOENT);
+            assert_eq!(status, expected);
+            assert_eq!(observed, writes);
+        }
+        assert_eq!(launch_elapsed_us(None, libc::CLOCK_MONOTONIC), -1);
+    }
+
+    #[test]
+    fn macos_system_apps_share_the_app_tier_on_exec_and_workers() {
+        for path in [
+            "/System/Applications/System Settings.app/Contents/MacOS/System Settings",
+            "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit",
+            "/System/Applications/App Store.app/Contents/MacOS/App Store",
+            "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+            "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari",
+            "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder",
+            "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock",
+        ] {
+            let exec = classify_ui_sched_tier(path.as_bytes());
+            let worker = threads::classify_process_sched_tier(path.as_bytes());
+            assert_eq!(exec, UiSchedTier::ForegroundApp, "{path}");
+            assert_eq!(worker, threads::ProcessSchedTier::ForegroundApp, "{path}");
+            assert_eq!(exec.nice(), worker.baseline_nice());
+            assert_eq!(exec.uclamp_min(path.as_bytes()), 0);
+            assert_eq!(threads::nice_for_qos(worker, 6, false), -4);
+            assert!(threads::nice_for_qos(worker, 2, false) > 0);
+        }
+        for path in [
+            "/System/Library/CoreServices/WallpaperAgent.app/Contents/MacOS/WallpaperAgent",
+            "/System/Library/ExtensionKit/Extensions/Bluetooth.appex/Contents/MacOS/Bluetooth",
+            "/System/Applications/A.app/Contents/XPCServices/B.xpc/Contents/MacOS/B",
+            "/System/Applications/A.app/Contents/PlugIns/B.appex/Contents/MacOS/B",
+            "/System/Applications/A.app/Contents/MacOS/Helper",
+            "/System/Applications/A.app/Contents/MacOS/A/subprocess",
+            "/System/Applications/.app/Contents/MacOS/",
+            "/System/Applications/A.app/A",
+            "/System/Library/CoreServices/Dock.app/Contents/MacOS/DockHelper",
+            "/usr/sbin/bluetoothd",
+        ] {
+            assert_eq!(classify_ui_sched_tier(path.as_bytes()), UiSchedTier::Default, "{path}");
+            assert_eq!(
+                threads::classify_process_sched_tier(path.as_bytes()),
+                threads::ProcessSchedTier::Default,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
     fn window_server_uses_the_same_compositor_tier_at_exec_and_on_workers() {
         let path = b"/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer";
         let exec = classify_ui_sched_tier(path);
@@ -7070,7 +7199,7 @@ pub(crate) mod tests {
             UiSchedTier::CompositorOrShell
         );
         assert_eq!(UiSchedTier::CompositorOrShell.nice(), -8);
-        assert_eq!(UiSchedTier::CompositorOrShell.uclamp_min(), 768);
+        assert_eq!(UiSchedTier::CompositorOrShell.uclamp_min(b"/usr/libexec/backboardd"), 768);
 
         assert_eq!(classify_ui_sched_tier(b"/Applications/MobileSafari.app/MobileSafari"), UiSchedTier::ForegroundApp);
         assert_eq!(
@@ -7078,7 +7207,7 @@ pub(crate) mod tests {
             UiSchedTier::ForegroundApp
         );
         assert_eq!(UiSchedTier::ForegroundApp.nice(), -4);
-        assert_eq!(UiSchedTier::ForegroundApp.uclamp_min(), 512);
+        assert_eq!(UiSchedTier::ForegroundApp.uclamp_min(b"/Applications/MobileSafari.app/MobileSafari"), 512);
 
         // Background poster/widget extensions must not inherit compositor/app boosts.
         assert_eq!(
@@ -7093,7 +7222,7 @@ pub(crate) mod tests {
         );
         assert_eq!(classify_ui_sched_tier(b"/sbin/launchd"), UiSchedTier::Default);
         assert_eq!(UiSchedTier::Default.nice(), 0);
-        assert_eq!(UiSchedTier::Default.uclamp_min(), 0);
+        assert_eq!(UiSchedTier::Default.uclamp_min(b"/sbin/launchd"), 0);
     }
 
     #[test]
@@ -7107,7 +7236,7 @@ pub(crate) mod tests {
         assert_eq!(before.policy, crate::sys::SCHED_OTHER as u32, "test thread must run under normal CFS");
 
         // Default tier resets nice=0, uclamp.min=0 and must never switch to realtime.
-        apply_ui_sched_tier(b"/sbin/launchd");
+        let _ = apply_ui_sched_tier(b"/sbin/launchd");
         let after = read_current_sched().expect("SYS_sched_getattr must succeed after apply_ui_sched_tier");
         assert_eq!(after.policy, crate::sys::SCHED_OTHER as u32);
         assert_eq!(after.util_min, 0);

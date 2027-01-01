@@ -99,7 +99,7 @@ pub enum ProcessSchedTier {
     CompositorOrShell,
     /// Keep legacy QoS at the UI baseline on hosts without utilization clamps.
     UiFloor,
-    /// Foreground apps (`/Applications/*`, `/var/containers/Bundle/Application/*`, excluding `.appex/`).
+    /// Application main programs, including Mac system apps and excluding embedded extensions.
     ForegroundApp,
     /// Heavy wallpaper/poster extensions (`*PosterExtension*`, `PosterBoard`): capped at nice >= +4.
     BackgroundPoster,
@@ -123,7 +123,47 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// Classifies a guest executable path into its scheduling tier (identical rules to `proc.rs`).
+/// Match the same main programs for exec and worker QoS. The image
+/// platform is determined after scheduling, so use the exact Mac layout.
+pub(crate) fn foreground_bundle(path: &[u8]) -> bool {
+    if path.starts_with(b"/Applications/")
+        || path.starts_with(b"/var/containers/Bundle/Application/")
+        || path.starts_with(b"/private/var/containers/Bundle/Application/")
+    {
+        return !contains_bytes(path, b".appex/");
+    }
+    mac_app_main(path)
+}
+
+pub(crate) fn mac_app_main(path: &[u8]) -> bool {
+    // CoreServices also hosts many daemons. Limit this to the two
+    // interactive desktop apps, at their full paths.
+    if matches!(
+        path,
+        b"/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"
+            | b"/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock"
+    ) {
+        return true;
+    }
+    let Some(relative) = path
+        .strip_prefix(b"/System/Applications/")
+        .or_else(|| path.strip_prefix(b"/System/Volumes/Preboot/Cryptexes/App/System/Applications/"))
+    else {
+        return false;
+    };
+    // Example: Safari.app/Contents/MacOS/Safari. An embedded service,
+    // extension or nested helper never qualifies through its parent app.
+    let relative = relative.strip_prefix(b"Utilities/").unwrap_or(relative);
+    let mut parts = relative.split(|&b| b == b'/');
+    let Some(name) = parts.next().and_then(|bundle| bundle.strip_suffix(b".app")) else { return false };
+    !name.is_empty()
+        && parts.next() == Some(b"Contents")
+        && parts.next() == Some(b"MacOS")
+        && parts.next() == Some(name)
+        && parts.next().is_none()
+}
+
+/// Classifies a guest executable path into its scheduling tier with the worker-specific WebKit rule.
 pub fn classify_process_sched_tier(path: &[u8]) -> ProcessSchedTier {
     let base = match path.iter().rposition(|&b| b == b'/') {
         Some(slash) => &path[slash + 1..],
@@ -135,11 +175,8 @@ pub fn classify_process_sched_tier(path: &[u8]) -> ProcessSchedTier {
     if contains_bytes(base, b"PosterExtension") || base == b"PosterBoard" {
         return ProcessSchedTier::BackgroundPoster;
     }
-    let is_app_bundle = path.starts_with(b"/Applications/")
-        || path.starts_with(b"/var/containers/Bundle/Application/")
-        || path.starts_with(b"/private/var/containers/Bundle/Application/");
     let is_webkit_fg = base.starts_with(b"com.apple.WebKit.GPU") || base.starts_with(b"com.apple.WebKit.WebContent");
-    if (is_app_bundle && !contains_bytes(path, b".appex/")) || is_webkit_fg {
+    if foreground_bundle(path) || is_webkit_fg {
         return ProcessSchedTier::ForegroundApp;
     }
     ProcessSchedTier::Default
