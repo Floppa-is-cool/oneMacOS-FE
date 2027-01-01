@@ -1040,6 +1040,9 @@ struct DisplayState {
 #[derive(Default)]
 struct SurfaceState {
     surfaces: BTreeMap<u32, SurfaceBlock>,
+    // Only successful imports. The surface mutex also protects this index.
+    // Never use it to bypass the hold, generation or completion checks.
+    by_offset: HashMap<u64, u32>,
     // One entry per outstanding (queue, surface), ordered by the queue's retirement watermark.
     writers: BTreeSet<(u64, u64, u32)>,
     serials: u64,
@@ -1051,6 +1054,12 @@ struct SurfaceState {
 }
 
 impl SurfaceState {
+    fn held_block(&mut self, offset: u64) -> Option<(u32, &mut SurfaceBlock)> {
+        let id = *self.by_offset.get(&offset)?;
+        let b = self.surfaces.get_mut(&id)?;
+        (b.offset == offset && !b.making && !b.releasing && !b.quarantined).then_some((id, b))
+    }
+
     fn note_write(&mut self, surface: u32, offset: u64, queue: u64, seqno: u64) {
         let Some(b) = self.surfaces.get_mut(&surface) else { return };
         if b.offset != offset {
@@ -1081,6 +1090,10 @@ impl SurfaceState {
 
     fn remove_surface(&mut self, surface: u32) {
         if let Some(b) = self.surfaces.remove(&surface) {
+            // A refused import can give the offset back before this cleanup.
+            if self.by_offset.get(&b.offset) == Some(&surface) {
+                self.by_offset.remove(&b.offset);
+            }
             for (queue, seq) in b.writes {
                 self.writers.remove(&(queue, seq, surface));
             }
@@ -3776,6 +3789,7 @@ impl Host {
         if let Some(b) = surf.surfaces.get_mut(&surface) {
             b.making = false;
             b.holds.insert(c.id, 1);
+            surf.by_offset.insert(offset, surface);
         }
         self.post_fire(block_grant(RGFX_CMD_BLOCK_SHARE, context, offset, size));
         self.surface_changed.notify_all();
@@ -3798,9 +3812,7 @@ impl Host {
         let s = self.started();
         let surface = {
             let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let Some((&surface_id, b)) =
-                surf.surfaces.iter_mut().find(|(_, b)| b.offset == offset && !b.making && !b.releasing)
-            else {
+            let Some((surface_id, b)) = surf.held_block(offset) else {
                 return K_IO_RETURN_BAD_ARGUMENT;
             };
             let Some(cnt) = b.holds.get_mut(&client_id) else { return K_IO_RETURN_BAD_ARGUMENT };
@@ -6421,6 +6433,27 @@ mod tests {
     }
 
     #[test]
+    fn surface_index_ignores_failed_imports_and_never_resurrects_a_retired_block() {
+        let mut state = SurfaceState::default();
+        let offset = K_PAGE;
+        state.surfaces.insert(1, SurfaceBlock { offset, making: true, ..Default::default() });
+        assert!(state.held_block(offset).is_none());
+        state.surfaces.insert(2, SurfaceBlock { offset, ..Default::default() });
+        state.by_offset.insert(offset, 2);
+        state.remove_surface(1);
+        assert_eq!(state.held_block(offset).unwrap().0, 2);
+        state.surfaces.get_mut(&2).unwrap().releasing = true;
+        assert!(state.held_block(offset).is_none());
+        let b = state.surfaces.get_mut(&2).unwrap();
+        b.releasing = false;
+        b.quarantined = true;
+        assert!(state.held_block(offset).is_none());
+        state.remove_surface(2);
+        assert!(state.by_offset.is_empty());
+        assert!(state.held_block(offset).is_none());
+    }
+
+    #[test]
     fn last_release_pins_the_block_during_a_cpu_download() {
         let h = TestHarness::new(0, false);
         let offset = h.host.blocks_lock.lock().unwrap().take_block(K_SURFACE_TAKEN, K_PAGE).unwrap();
@@ -6430,6 +6463,7 @@ mod tests {
             .unwrap()
             .surfaces
             .insert(77, SurfaceBlock { offset, syncing: true, holds: BTreeMap::from([(1, 1)]), ..Default::default() });
+        h.host.surface_lock.lock().unwrap().by_offset.insert(offset, 77);
         let dev = h.dev.clone();
         let host = h.host.clone();
         *h.dev.on_control_doorbell.lock().unwrap() = Some(Box::new(move || {

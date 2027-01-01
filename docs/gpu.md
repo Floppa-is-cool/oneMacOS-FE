@@ -7,6 +7,8 @@ hooks file checked against the pinned plug-in source; **not run in a guest**.
 
 ## Native macOS compositor
 
+The FE16 Rust GPU host indexes successfully imported surface blocks by offset while the surface mutex is held. Releasing a client's hold checks the current block and ownership in the original table. Refused imports never enter the index. Final release still waits for CPU downloads and the device reply, and quarantines a failed release. The display and fence contract is unchanged. The GPU host tests include an offset reuse after a failed import.
+
 FE16 fixes a retry timing bug in the zero-copy scanout receiver. A busy KMS commit with no outstanding fence gets the existing 8 ms backoff measured from the first wait. New mailbox frames can supersede an older pending frame without postponing the retry. An outstanding fence still controls the retry directly. Linux mailbox and fence fixtures passed. FE15's timing excerpt does not establish that this path caused any particular stall.
 
 iKernel and its GPU host classify `WindowServer` as a compositor at exec, on QoS workers and when a GPU client connects. This uses the existing normal CFS compositor profile. The native queue priority follows the deadline submission switch. See the [SM-X520 checks](../fe/FE11.md) for timing evidence to collect.
