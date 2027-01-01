@@ -1,5 +1,7 @@
 # The booter: xnuhost and the loader
 
+For [FE15 on SM-X520](../fe/FE15-touch.md), the detached helper opens a nonblocking, read-only panel descriptor before the Android gesture. xnuhost can adopt that same queue through the existing root-only session socket. The gesture is discarded before native input begins. Guest readiness arms a bounded slot check on a silent direct pointer and leaves the original reader open. The switch, ready flag and return watcher are unchanged.
+
 On the [FE14 tablet trial](../fe/FE14-touch.md), two standalone commands read the Samsung touchscreen. The launcher calls `--fe-touch-sample` before the relay starts and `--fe-touch-state` at report time. Both exit before session startup. A watch on the session directory wakes the input thread for one guarded check of an idle reader when the existing ready flag changes. The watchdog and the ready rule stay unchanged.
 
 On the [SM-X520 trial](../fe/FE11.md), xnuhost opens the passive input descriptors and connects to the root handoff socket under the stage mounted at `/data` before HAL initialization. It consumes the request and closes the socket after starting the input thread, including for offline sessions. If the launcher relay is unavailable, the input reader still starts.

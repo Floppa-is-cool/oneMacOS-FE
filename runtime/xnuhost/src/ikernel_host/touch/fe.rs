@@ -121,15 +121,47 @@ fn tsp_state(sec: &Path) -> Option<String> {
 
 fn state(device: Option<(&str, RawFd)>) -> String {
     let node = device.and_then(|(path, _)| path.strip_prefix("/dev/input/event")?.parse::<i32>().ok()).unwrap_or(-1);
-    let status = std::fs::read_to_string(format!("/sys/class/input/event{node}/device/device/power/runtime_status"))
-        .unwrap_or_default();
+    let input = Path::new("/sys/class/input").join(format!("event{node}/device"));
+    let status = std::fs::read_to_string(input.join("device/power/runtime_status")).unwrap_or_default();
     let pm = match status.trim() {
         s @ ("active" | "suspended" | "suspending" | "resuming" | "unsupported") => s,
         _ => "unknown",
     };
     let tsp = tsp_state(Path::new("/sys/class/sec"));
     let live = device.and_then(|(_, fd)| resync(fd)).map_or(-1, |s| s.slots.iter().filter(|s| s.0 >= 0).count() as i32);
-    format!("node={node} tsp={} pm={pm} live={live}", tsp.as_deref().unwrap_or("?"))
+    let input_flags = input_state(&input, Path::new("/sys/kernel/irq"));
+    format!("node={node} tsp={} pm={pm} live={live} {input_flags}", tsp.as_deref().unwrap_or("?"))
+}
+
+// Unlike the Samsung tsp switch, these belong to the Linux input device.
+// Only report an IRQ count when that exact input's parent names the IRQ.
+fn input_state(input: &Path, irqs: &Path) -> String {
+    let flag = |name| match std::fs::read_to_string(input.join(name)).unwrap_or_default().trim() {
+        "0" => '0',
+        "1" => '1',
+        _ => '?',
+    };
+    let irq_count = || {
+        let irq = std::fs::read_to_string(input.join("device/irq")).ok()?.trim().parse::<u32>().ok()?;
+        if irq == 0 {
+            return None;
+        }
+        std::fs::read_to_string(irqs.join(format!("{irq}/per_cpu_count")))
+            .ok()?
+            .trim()
+            .split(',')
+            .try_fold(0i64, |sum, s| sum.checked_add(i64::from(s.trim().parse::<u32>().ok()?)))
+    };
+    // Device-tree compatible values are NUL-delimited. Do not copy arbitrary
+    // hardware strings or assume all SM-X520 revisions use the same controller.
+    let compatible = std::fs::read(input.join("device/of_node/compatible")).unwrap_or_default();
+    let matches = |name| compatible.split(|b| *b == 0).any(|s| s == name);
+    let chip = match (matches(&b"himax,hxcommon"[..]), matches(&b"nvt_ts_spi"[..])) {
+        (true, false) => "himax",
+        (false, true) => "novatek",
+        _ => "unknown",
+    };
+    format!("inhibited={} enabled={} irq={} chip={chip}", flag("inhibited"), flag("enabled"), irq_count().unwrap_or(-1))
 }
 
 pub(super) fn snapshot(phase: &str, devices: &[Device]) {
@@ -173,6 +205,192 @@ fn capture(fd: RawFd, limit: Duration) -> Evidence {
         }
     }
     counts
+}
+
+// An event-driven resync cannot recover from a completely silent queue. Only
+// the FE direct pointer may follow the kernel's live protocol-B slots. Require
+// an initial empty state and let real contact events take over permanently.
+#[derive(Default)]
+pub(super) struct Fallback {
+    next: Option<Instant>,
+    slots: Option<usize>,
+    armed: bool,
+    active: bool,
+    native: bool,
+    failed: bool,
+    checks: u64,
+    held: u64,
+    frames: u64,
+    errors: u64,
+}
+
+enum Sample {
+    Idle,
+    Live(MtSnapshot),
+    Busy,
+}
+
+fn sample(
+    t: &Touch,
+    count: usize,
+    mut query: impl FnMut(u16) -> Option<[i32; SLOTS]>,
+    selected: impl FnOnce() -> Option<usize>,
+) -> Option<Sample> {
+    let ids = query(ABS_MT_TRACKING_ID)?;
+    // EVIOCGMTSLOTS leaves the unused tail untouched. Zero is a live ID.
+    if ids[..count].iter().all(|id| *id < 0) {
+        return Some(Sample::Idle);
+    }
+    let xs = query(ABS_MT_POSITION_X)?;
+    let ys = query(ABS_MT_POSITION_Y)?;
+    let cur = selected()?;
+    if cur >= count || query(ABS_MT_TRACKING_ID)?[..count] != ids[..count] {
+        return Some(Sample::Busy); // lift, replacement or second contact during the query
+    }
+    let mut slots = [(-1, 0, 0); SLOTS];
+    for i in 0..count {
+        if ids[i] >= 0 {
+            if !(t.ax.min..=t.ax.max).contains(&xs[i]) || !(t.ay.min..=t.ay.max).contains(&ys[i]) {
+                return None;
+            }
+            slots[i] = (ids[i], xs[i], ys[i]);
+        }
+    }
+    Some(Sample::Live(MtSnapshot { selected: cur, slots }))
+}
+
+impl Fallback {
+    pub(super) fn reset_reader(&mut self) {
+        *self =
+            Self { checks: self.checks, held: self.held, frames: self.frames, errors: self.errors, ..Self::default() };
+    }
+
+    pub(super) fn observe(&mut self, e: &InputEvent) {
+        if matches!(
+            (e.kind, e.code),
+            (EV_KEY, BTN_TOUCH)
+                | (EV_ABS, ABS_MT_TRACKING_ID | ABS_MT_POSITION_X | ABS_MT_POSITION_Y)
+                | (EV_SYN, SYN_DROPPED)
+        ) {
+            self.native = true;
+        }
+    }
+
+    pub(super) fn timeout(&self, now: Instant) -> i32 {
+        if self.native || self.failed {
+            return -1;
+        }
+        let Some(next) = self.next else { return 0 };
+        next.saturating_duration_since(now).as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
+    }
+
+    // Start at 32 ms (one tracking-ID query while idle), speed up only for
+    // live touches. Avoid sampling while the screen is off or before ready.
+    pub(super) fn tick(&mut self, devices: &mut [Device], panel: &Panel, mut send: impl FnMut(&[u8], u64) -> bool) {
+        let now = Instant::now();
+        if self.timeout(now) != 0 {
+            return;
+        }
+        self.next = Some(now + Duration::from_millis(250));
+        let Some(d) = devices.iter_mut().find(|d| d.touch.is_some()) else { return };
+        let Some(t) = d.touch.as_mut() else { return };
+        if t.protocol != MtProtocol::B || t.ax.max <= t.ax.min || t.ay.max <= t.ay.min {
+            self.failed = true;
+            return;
+        }
+        let fd = d.fd.as_raw_fd();
+        let enabled = crate::session::is_guest_ready() && power(panel) == DisplayPower::On && panel.connected();
+        if !enabled && !self.active {
+            self.armed = false;
+            return;
+        }
+        let result = if enabled {
+            self.checks += 1;
+            let count = self.slots.or_else(|| {
+                let info = evdev::abs(fd, ABS_MT_SLOT)?;
+                (info.minimum == 0 && (0..SLOTS as i32).contains(&info.maximum)).then(|| info.maximum as usize + 1)
+            });
+            self.slots = count;
+            let result = count.and_then(|count| {
+                sample(
+                    t,
+                    count,
+                    |code| evdev::mt_slots(fd, code),
+                    || usize::try_from(evdev::abs(fd, ABS_MT_SLOT)?.value).ok(),
+                )
+            });
+            // If a real packet arrived while reading axes, drain it first.
+            if !matches!(result, Some(Sample::Idle)) || self.active {
+                let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                // SAFETY: d holds the descriptor across the nonblocking call.
+                if unsafe { libc::poll(&mut p, 1, 0) } != 0 {
+                    return;
+                }
+            }
+            result
+        } else {
+            Some(Sample::Idle) // release any existing drag on screen-off
+        };
+        let ns = xh_core::time::monotonic_ns();
+        self.apply(t, result, ns, |frame| send(frame, ns));
+        if enabled {
+            self.next = Some(now + Duration::from_millis(if self.active { 12 } else { 32 }));
+        } else {
+            self.armed = false;
+        }
+    }
+
+    fn apply(&mut self, t: &mut Touch, result: Option<Sample>, ns: u64, send: impl FnOnce(&[u8]) -> bool) {
+        let frame = match result {
+            Some(Sample::Idle) => {
+                self.armed = true;
+                if !std::mem::take(&mut self.active) {
+                    return;
+                }
+                t.disconnect(ns)
+            }
+            Some(Sample::Live(snapshot)) => {
+                self.held += 1;
+                if !self.armed {
+                    return;
+                }
+                self.active = true;
+                t.restore(snapshot);
+                t.frame(ns)
+            }
+            Some(Sample::Busy) => return,
+            None => {
+                self.errors += 1;
+                self.failed = self.errors >= 3;
+                self.armed = false;
+                if !std::mem::take(&mut self.active) {
+                    return;
+                }
+                t.disconnect(ns)
+            }
+        };
+        if !frame.is_empty() {
+            if send(frame) {
+                self.frames += 1;
+            } else {
+                // Lost the panel link. Wait for a new idle-to-contact edge.
+                t.disconnect(ns);
+                self.active = false;
+                self.armed = false;
+            }
+        }
+    }
+
+    pub(super) fn report(&self) {
+        logi!(
+            "ikernel: FE touch fallback checks={} held={} frames={} errors={} native={}",
+            self.checks,
+            self.held,
+            self.frames,
+            self.errors,
+            u8::from(self.native)
+        );
+    }
 }
 
 // IDPT is an absolute mouse. A second contact must release the drag before
@@ -230,6 +448,134 @@ impl Scroll {
 mod tests {
     use super::*;
 
+    fn mouse() -> Touch {
+        let axis = Axis { min: 0, max: 1000 };
+        let mut t = Touch::with_mode(axis, axis, None, TouchWireMode::TouchMouse { rotate_deg: 90 });
+        t.scroll = Some(Scroll::default());
+        t
+    }
+
+    fn live(x: i32) -> Option<Sample> {
+        let mut slots = [(-1, 0, 0); SLOTS];
+        slots[3] = (0, x, 500);
+        Some(Sample::Live(MtSnapshot { selected: 3, slots }))
+    }
+
+    #[test]
+    fn x520_idle_slot_probe_ignores_zero_tail_and_rejects_torn_snapshots() {
+        let t = mouse();
+        let mut ids = [0; SLOTS];
+        ids[..4].fill(-1);
+        let mut calls = 0;
+        let idle = sample(
+            &t,
+            4,
+            |code| {
+                calls += 1;
+                assert_eq!(code, ABS_MT_TRACKING_ID);
+                Some(ids)
+            },
+            || panic!("idle probe must not read other axes"),
+        );
+        assert!(matches!(idle, Some(Sample::Idle)));
+        assert_eq!(calls, 1);
+        ids[3] = 0;
+        let read = |last_id, x| {
+            let mut ids = ids;
+            sample(
+                &t,
+                4,
+                |code| match code {
+                    ABS_MT_TRACKING_ID => {
+                        let result = ids;
+                        ids[3] = last_id;
+                        Some(result)
+                    }
+                    ABS_MT_POSITION_X => Some([x; SLOTS]),
+                    ABS_MT_POSITION_Y => Some([500; SLOTS]),
+                    _ => panic!(),
+                },
+                || Some(3),
+            )
+        };
+        let Some(Sample::Live(snapshot)) = read(0, 250) else { panic!() };
+        assert_eq!(snapshot.slots[3], (0, 250, 500));
+        assert_eq!(snapshot.slots[4].0, -1);
+        assert!(matches!(read(-1, 250), Some(Sample::Busy)));
+        assert!(matches!(read(1, 250), Some(Sample::Busy)));
+        assert!(read(0, 1001).is_none());
+    }
+
+    #[test]
+    fn x520_fallback_requires_idle_edge_and_shares_native_rotation_drag_and_lift() {
+        let mut t = mouse();
+        let mut f = Fallback::default();
+        let mut frames = Vec::new();
+        let mut emit = |frame: &[u8]| {
+            let (time, n) = wire::ClientMsg::decode(frame).unwrap().unwrap();
+            assert!(matches!(time, wire::ClientMsg::Time(_)));
+            frames.push(wire::ClientMsg::decode(&frame[n..]).unwrap().unwrap().0);
+            true
+        };
+        f.apply(&mut t, live(250), 1, &mut emit);
+        f.apply(&mut t, Some(Sample::Idle), 2, &mut emit);
+        f.apply(&mut t, live(250), 3, &mut emit);
+        f.apply(&mut t, live(250), 4, &mut emit);
+        f.apply(&mut t, live(750), 5, &mut emit);
+        f.apply(&mut t, Some(Sample::Idle), 6, &mut emit);
+        f.apply(&mut t, Some(Sample::Idle), 7, &mut emit);
+        let pointer = |buttons, y| wire::ClientMsg::Pointer { buttons, absolute: true, x: 0.5, y };
+        assert_eq!(frames, [pointer(1, 0.25), pointer(1, 0.75), pointer(0, 0.75)]);
+        assert_eq!(f.frames, 3);
+    }
+
+    #[test]
+    fn x520_real_stream_preempts_fallback_and_failed_reads_release_a_drag() {
+        let mut f = Fallback::default();
+        let mut t = mouse();
+        f.apply(&mut t, Some(Sample::Idle), 1, |_| panic!());
+        f.apply(&mut t, live(200), 2, |_| true);
+        assert_eq!(t.pointer_slot, Some(3));
+        f.apply(&mut t, None, 3, |_| true);
+        assert!(t.pointer_slot.is_none());
+        assert_eq!(f.frames, 2);
+        f.apply(&mut t, live(200), 4, |_| panic!("no idle state after error"));
+        f.apply(&mut t, None, 5, |_| panic!());
+        f.apply(&mut t, None, 6, |_| panic!());
+        let now = Instant::now();
+        assert_eq!(f.timeout(now), -1);
+        f.reset_reader();
+        f.next = Some(now + Duration::from_micros(1001));
+        assert_eq!(f.timeout(now), 2);
+        assert_eq!(f.timeout(now + Duration::from_millis(2)), 0);
+        f.observe(&InputEvent { kind: EV_KEY, code: BTN_TOUCH, value: 1, ..InputEvent::default() });
+        assert_eq!(f.timeout(now), -1);
+    }
+
+    #[test]
+    fn x520_reports_only_exact_input_flags_and_parent_irq_count() {
+        let input = std::env::temp_dir().join(format!("fe-flags-{}", std::process::id()));
+        std::fs::create_dir_all(input.join("device")).unwrap();
+        std::fs::create_dir_all(input.join("15")).unwrap();
+        std::fs::write(input.join("enabled"), "private").unwrap();
+        std::fs::write(input.join("15/per_cpu_count"), "4, 3, 10\n").unwrap();
+        assert_eq!(input_state(&input, &input), "inhibited=? enabled=? irq=-1 chip=unknown");
+        std::fs::write(input.join("device/irq"), "15\n").unwrap();
+        std::fs::write(input.join("inhibited"), "0\n").unwrap();
+        std::fs::write(input.join("enabled"), "1\n").unwrap();
+        std::fs::create_dir_all(input.join("device/of_node")).unwrap();
+        let compatible = input.join("device/of_node/compatible");
+        std::fs::write(&compatible, b"private\0nvt_ts_spi\0").unwrap();
+        assert_eq!(input_state(&input, &input), "inhibited=0 enabled=1 irq=17 chip=novatek");
+        std::fs::write(&compatible, b"himax,hxcommon\0").unwrap();
+        assert!(input_state(&input, &input).ends_with("chip=himax"));
+        std::fs::write(&compatible, b"fake_himax,hxcommon\0").unwrap();
+        assert!(input_state(&input, &input).ends_with("chip=unknown"));
+        std::fs::write(&compatible, b"himax,hxcommon\0nvt_ts_spi\0").unwrap();
+        assert!(input_state(&input, &input).ends_with("chip=unknown"));
+        std::fs::remove_dir_all(&input).unwrap();
+    }
+
     #[test]
     fn x520_ready_watch_consumed_only_once_preserves_device_watch() {
         let tmp = std::env::temp_dir().join(format!("fe-ready-{}", std::process::id()));
@@ -255,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn x520_initial_reopen_requires_idle_slots_no_activity_and_empty_queue() {
+    fn x520_manual_reopen_requires_idle_slots_no_activity_and_empty_queue() {
         use std::io::Write;
         let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
         let fd = reader.as_raw_fd();

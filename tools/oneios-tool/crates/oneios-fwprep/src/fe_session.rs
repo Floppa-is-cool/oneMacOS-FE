@@ -3,6 +3,7 @@
 use crate::util::{errorf, Result};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -70,16 +71,31 @@ fn wait_readable(file: &impl AsRawFd, limit: Duration) -> io::Result<()> {
     }
 }
 
-// Keep the native digitizer open across the gap between Android's last
-// reader and xnuhost's first. Never read events, grab it or write controls.
+// Open before the finger sample. The host can keep this same open file
+// description if it proves active and matches its own Samsung touchscreen.
 fn hold_touch() -> Option<std::fs::File> {
     for index in 0..64 {
         let path = format!("/sys/class/input/event{index}/device/name");
         if std::fs::read_to_string(path).is_ok_and(|s| s.trim() == "sec_touchscreen") {
-            return std::fs::File::open(format!("/dev/input/event{index}")).ok();
+            return std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                .open(format!("/dev/input/event{index}"))
+                .ok();
         }
     }
     None
+}
+
+// Attach the read-only queue to the length byte already on the wire. A
+// platform that rejects descriptor passing still gets the original packet.
+fn deliver(
+    mut client: &std::os::unix::net::UnixStream,
+    packet: &[u8; 106],
+    panel: Option<&std::fs::File>,
+) -> io::Result<()> {
+    let sent = panel.is_some_and(|fd| crate::localfd::send_fd(client, packet[0], &[fd.as_raw_fd()]).is_ok());
+    client.write_all(&packet[usize::from(sent)..])
 }
 
 fn relay() -> io::Result<()> {
@@ -104,7 +120,7 @@ fn relay() -> io::Result<()> {
         // Leave headroom for those checks while still bounding an abandoned request.
         wait_readable(&listener, Duration::from_secs(120))?;
         listener.set_nonblocking(true)?;
-        let (mut client, _) = listener.accept()?;
+        let (client, _) = listener.accept()?;
         let mut peer = libc::ucred { pid: 0, uid: !0, gid: !0 };
         let mut len = std::mem::size_of_val(&peer) as libc::socklen_t;
         // SAFETY: SO_PEERCRED fills a bounded ucred on a connected Unix stream.
@@ -121,7 +137,7 @@ fn relay() -> io::Result<()> {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         client.set_write_timeout(Some(Duration::from_secs(2)))?;
-        client.write_all(&packet)?;
+        deliver(&client, &packet, digitizer.as_ref())?;
         Ok(client)
     })();
     for b in &mut packet {
@@ -133,4 +149,25 @@ fn relay() -> io::Result<()> {
     // opens. Keep only the passive device handle, never the key, during setup.
     client.set_read_timeout(Some(Duration::from_secs(60)))?;
     client.read(&mut [0]).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn fe_session_reader_without_rights_support_gets_exactly_the_legacy_packet() {
+        let file = std::fs::File::open("/dev/null").unwrap();
+        for panel in [None, Some(&file)] {
+            for packet in [[0; 106], std::array::from_fn(|i| i as u8 + 1)] {
+                let (sender, mut reader) = UnixStream::pair().unwrap();
+                deliver(&sender, &packet, panel).unwrap();
+                drop(sender);
+                let mut got = Vec::new();
+                reader.read_to_end(&mut got).unwrap();
+                assert_eq!(got, packet);
+            }
+        }
+    }
 }

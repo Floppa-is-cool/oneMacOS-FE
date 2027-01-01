@@ -122,47 +122,50 @@ fn accept_firmware_fd(path: &Path, listener: UnixListener) -> Result<File> {
     Ok(File::from(fd))
 }
 
+/// Send exactly one byte with optional descriptors. Used by the FE panel handoff.
+pub(crate) fn send_fd(stream: &std::os::unix::net::UnixStream, marker: u8, fds: &[libc::c_int]) -> io::Result<()> {
+    let mut byte = marker;
+    let mut iov = libc::iovec { iov_base: (&mut byte as *mut u8).cast(), iov_len: 1 };
+    let mut control = [mem::MaybeUninit::<libc::cmsghdr>::uninit(); 16];
+    // SAFETY: zero-initialized msghdr with valid iovec and control buffer.
+    let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    if !fds.is_empty() {
+        let payload_len = mem::size_of_val(fds) as libc::c_uint;
+        msg.msg_control = control.as_mut_ptr().cast();
+        // SAFETY: computing CMSG buffer size for `fds`.
+        msg.msg_controllen = unsafe { libc::CMSG_SPACE(payload_len) } as _;
+        assert!(msg.msg_controllen as usize <= mem::size_of_val(&control));
+        // SAFETY: control buffer is large enough and properly aligned.
+        unsafe {
+            let hdr = libc::CMSG_FIRSTHDR(&msg);
+            (*hdr).cmsg_level = libc::SOL_SOCKET;
+            (*hdr).cmsg_type = libc::SCM_RIGHTS;
+            (*hdr).cmsg_len = libc::CMSG_LEN(payload_len) as _;
+            let dst = libc::CMSG_DATA(hdr).cast::<libc::c_int>();
+            for (i, &fd) in fds.iter().enumerate() {
+                dst.add(i).write_unaligned(fd);
+            }
+        }
+    }
+    // SAFETY: msg references live buffers for sendmsg.
+    let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) };
+    if sent == 0 {
+        Err(io::ErrorKind::WriteZero.into())
+    } else if sent < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::util::testutil::TempDir;
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::unix::net::UnixStream;
-
-    fn send_fd(stream: &UnixStream, marker: u8, fds: &[libc::c_int]) -> io::Result<()> {
-        let mut byte = marker;
-        let mut iov = libc::iovec { iov_base: (&mut byte as *mut u8).cast(), iov_len: 1 };
-        let mut control = [mem::MaybeUninit::<libc::cmsghdr>::uninit(); 16];
-        // SAFETY: zero-initialized msghdr with valid iovec and control buffer.
-        let mut msg: libc::msghdr = unsafe { mem::zeroed() };
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        if !fds.is_empty() {
-            let payload_len = mem::size_of_val(fds) as libc::c_uint;
-            msg.msg_control = control.as_mut_ptr().cast();
-            // SAFETY: computing CMSG buffer size for `fds`.
-            msg.msg_controllen = unsafe { libc::CMSG_SPACE(payload_len) } as _;
-            assert!(msg.msg_controllen as usize <= mem::size_of_val(&control));
-            // SAFETY: control buffer is large enough and properly aligned.
-            unsafe {
-                let hdr = libc::CMSG_FIRSTHDR(&msg);
-                (*hdr).cmsg_level = libc::SOL_SOCKET;
-                (*hdr).cmsg_type = libc::SCM_RIGHTS;
-                (*hdr).cmsg_len = libc::CMSG_LEN(payload_len) as _;
-                let dst = libc::CMSG_DATA(hdr).cast::<libc::c_int>();
-                for (i, &fd) in fds.iter().enumerate() {
-                    dst.add(i).write_unaligned(fd);
-                }
-            }
-        }
-        // SAFETY: msg references live buffers for sendmsg.
-        let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, 0) };
-        if sent < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
 
     #[test]
     fn receive_firmware_fd_round_trip() {

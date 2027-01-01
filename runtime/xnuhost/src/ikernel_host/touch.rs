@@ -27,6 +27,7 @@ use super::pen_link::{
 use super::wire::{self, Phase};
 
 pub(crate) mod fe;
+mod handoff;
 
 pub const SLOTS: usize = 16;
 
@@ -458,6 +459,13 @@ impl Touch {
         }
     }
 
+    fn restore(&mut self, state: MtSnapshot) {
+        self.cur = state.selected.min(SLOTS - 1);
+        for (s, (id, x, y)) in self.slots.iter_mut().zip(state.slots) {
+            (s.id, s.x, s.y) = (id, x, y);
+        }
+    }
+
     /// At SYN_REPORT return the changed records. Query the kernel after a drop or when a direct
     /// pointer frame has fresh activity but no tracking ID. Never press on startup state alone.
     pub fn event(&mut self, e: &InputEvent, resync: &mut dyn FnMut() -> Option<MtSnapshot>) -> &[u8] {
@@ -479,10 +487,7 @@ impl Touch {
                         self.contacts.clear();
                         self.contact = Contact::default();
                     } else if let Some(state) = resync() {
-                        self.cur = state.selected.min(SLOTS - 1);
-                        for (s, (id, x, y)) in self.slots.iter_mut().zip(state.slots) {
-                            (s.id, s.x, s.y) = (id, x, y);
-                        }
+                        self.restore(state);
                     } else if matches!(self.mode, TouchWireMode::TouchMouse { .. }) {
                         // A failed snapshot after a drop cannot safely continue an old drag.
                         for s in &mut self.slots {
@@ -1486,9 +1491,9 @@ fn read_main(
     let direct_mouse = matches!(active_wire_mode(), TouchWireMode::TouchMouse { .. });
     let mut key = DisplayKey::default();
     let mut evidence = input.fe.then(fe::Evidence::default);
-    // The FE relay holds an overlapping descriptor at early open. Only
-    // consider refreshing that original reader once the guest is ready.
-    let mut original = input.fe && input.devices.iter().any(|d| d.touch.is_some());
+    // Keep the original open through Android teardown and the first flip.
+    // The FE14 tablet trace showed that a forced reopen did not recover it.
+    let mut fallback = (input.fe && direct_mouse).then(fe::Fallback::default);
     let mut ready_watch = if input.fe && direct_mouse {
         input.watch.as_ref().and_then(|fd| fe::watch_ready(fd, crate::session::session_dir()?))
     } else {
@@ -1502,7 +1507,11 @@ fn read_main(
             p.revents = 0;
         }
         // A ready transition before watch registration gets one immediate drain.
-        let timeout = if ready_watch.is_some() && crate::session::is_guest_ready() { 0 } else { -1 };
+        let timeout = if ready_watch.is_some() && crate::session::is_guest_ready() {
+            0
+        } else {
+            fallback.as_ref().map_or(-1, |f| f.timeout(std::time::Instant::now()))
+        };
         // SAFETY: valid pollfds.
         let r = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if r < 0 {
@@ -1516,6 +1525,9 @@ fn read_main(
             if let Some(counts) = &evidence {
                 logi!("ikernel: FE touch summary {}", counts);
                 fe::snapshot("summary", &input.devices);
+            }
+            if let Some(f) = &fallback {
+                f.report();
             }
             return;
         }
@@ -1535,6 +1547,9 @@ fn read_main(
             while let Some(n) = evdev::read(raw, &mut events) {
                 for e in &events[..n] {
                     if d.touch.is_some() {
+                        if let Some(f) = &mut fallback {
+                            f.observe(e);
+                        }
                         if let Some(counts) = &mut evidence {
                             counts.observe(e);
                         }
@@ -1692,35 +1707,45 @@ fn read_main(
                 logi!("ikernel: FE touch ready {}", counts);
             }
         }
-        // Keep the manual Side wake path. A single automatic refresh needs
-        // stronger evidence, including idle slots and no pending contacts.
+        // A manual Side wake may refresh a silent, demonstrably idle reader.
         let current = devices.iter().find(|d| d.touch.is_some());
-        let refresh = first_contact
+        let refresh = backlight_wake
+            && first_contact
             && first_touch
-            && (backlight_wake
-                || (ready
-                    && original
-                    && current.zip(evidence.as_ref()).is_some_and(|(d, counts)| {
-                        let fd = d.fd.as_raw_fd();
-                        counts.silent(fd, resync(fd))
-                    })));
-        if rescan || refresh || ready {
+            && current.zip(evidence.as_ref()).is_some_and(|(d, counts)| {
+                let fd = d.fd.as_raw_fd();
+                counts.silent(fd, resync(fd))
+            });
+        if rescan || refresh || ready || (backlight_wake && current.is_none()) {
             if refresh && current.is_some() {
-                logi!(
-                    "ikernel: input: released silent touchscreen on {}",
-                    if backlight_wake { "wake" } else { "guest ready" }
-                );
+                logi!("ikernel: input: released silent touchscreen on wake");
                 if let Some(counts) = &evidence {
                     logi!("ikernel: FE touch resume {}", counts);
                 }
             }
             if input.reconnect(refresh, || open_devices(policy, None, true).into_iter().find(|d| d.touch.is_some())) {
-                original = false;
+                if let Some(f) = &mut fallback {
+                    f.reset_reader();
+                }
                 changed = true;
             }
         }
         if changed {
             rebuild_pollfds(&input, stop, &mut fds);
+        }
+        if let Some(f) = &mut fallback {
+            f.tick(&mut input.devices, &panel, |frame, ns| {
+                first_contact = false;
+                let sent = panel.send(frame);
+                if let Some(counts) = &mut evidence {
+                    counts.delivery(frame, sent);
+                }
+                if sent && first_touch {
+                    first_touch = false;
+                    logi!("ikernel: FE touch first slot frame us {}", ns / 1000);
+                }
+                sent
+            });
         }
     }
 }

@@ -308,6 +308,19 @@ impl UplinkStart {
 pub(super) struct FeSession(std::os::unix::net::UnixStream);
 
 impl FeSession {
+    /// Peek only the first byte (SSID length, zero offline). Linux duplicates
+    /// queued rights for the peek. The unchanged read_exact below consumes the
+    /// stream, dropping ancillary data without copying any key into this path.
+    pub(super) fn panel_queue(&self) -> Option<OwnedFd> {
+        use std::os::fd::AsFd;
+        self.0.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+        let mut got = xh_core::fd::recv_with_fds(self.0.as_fd(), &mut [0], 2, libc::MSG_PEEK).ok()?;
+        if got.length != 1 || got.truncated || got.fds.len() != 1 {
+            return None;
+        }
+        got.fds.pop()
+    }
+
     pub(super) fn connect() -> Option<Self> {
         const ENDPOINT: &str = "/data/.fe-wifi-once";
         let stream = match std::os::unix::net::UnixStream::connect(ENDPOINT) {
@@ -7254,6 +7267,34 @@ unreachable default dev lo table 254 metric 4278198272\n";
                 if reset == CTL_OP_JOIN { jreq(b"Cafe", KEY_NONE, &[], true).encode().to_vec() } else { vec![0] };
             assert_eq!(ctl.request(-1, reset, &request).unwrap().0, 0);
             assert_eq!(get(), (0, vec![0; 10]));
+        }
+    }
+
+    #[test]
+    fn fe_panel_peek_preserves_the_join_and_rejects_multiple_rights() {
+        use std::io::{IoSlice, Write};
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let fds = [file.as_fd(); 3];
+        for count in 0..=3 {
+            let (mut relay, host) = UnixStream::pair().unwrap();
+            let session = FeSession(host);
+            assert_eq!(xh_core::fd::send_with_fds(relay.as_fd(), &[IoSlice::new(&[1])], &fds[..count], 0).unwrap(), 1);
+            let mut packet = [0; CTL_JOIN_LEN];
+            packet[1] = b'a';
+            packet[39] = KEY_PASSPHRASE;
+            packet[40] = 8;
+            relay.write_all(&packet[1..]).unwrap();
+            drop(relay);
+            let got = session.panel_queue();
+            assert_eq!(got.is_some(), count == 1);
+            if let Some(fd) = got {
+                // SAFETY: the peek owns this duplicate for the entire call.
+                let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+                assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+            }
+            assert_eq!(session.receive(None), "control unavailable");
         }
     }
 
