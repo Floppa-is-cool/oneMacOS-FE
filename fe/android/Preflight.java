@@ -120,7 +120,7 @@ public final class Preflight extends Activity {
     }
 
     private String report() {
-        return device + "\nFE14 · Android " + Build.VERSION.RELEASE + " · " + Build.DISPLAY
+        return device + "\nFE15 · Android " + Build.VERSION.RELEASE + " · " + Build.DISPLAY
             + " · security patch " + Build.VERSION.SECURITY_PATCH + "\n" + space + "\n" + status + "\n" + history;
     }
 

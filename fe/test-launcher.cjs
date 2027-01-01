@@ -60,7 +60,7 @@ async function test(browser) {
     window.requests = [];
     window.update = data => pair.port1.postMessage(JSON.stringify(data));
     pair.port1.onmessage = e => window.requests.push(e.data);
-    window.postMessage("FE14", location.origin, [pair.port2]);
+    window.postMessage("FE15", location.origin, [pair.port2]);
   });
   await page.waitForFunction(() => window.requests.includes("ready"));
   const state = { eligible:false, busy:false, step:"SETUP", system:"Android", status:"Testing" };

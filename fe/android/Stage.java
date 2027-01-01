@@ -26,10 +26,14 @@ final class Stage implements AutoCloseable {
     private static final String FE11_LIST = "57693c0e5d297d9663036746ee2c5c20cf8113a9cc7d7404c0c6905bd6dcd49f";
     private static final String FE12_LIST = "b0e8ee0abdd1a71213dc962336d50af15a329b5d602b595560367035bf771eb7";
     private static final String FE13_LIST = "df74a0068c66c008776b70b6b0291cc455341d65534249be7bfa059977162f8d";
-    static final String TOUCH_PROMPT = "Slide a bare finger on the screen now for 4 seconds";
+    private static final String FE14_LIST = "65e03e2d760dd3736df93648434cf781ffe4398d19cf74c8a02cd158743b4493";
+    static final String TOUCH_PROMPT = "Slide a bare finger for 4 seconds, then lift. Keep the S Pen away.";
     static final String TOUCH = "FE touch ((before|android|open|ready|resume|summary|after) "
         + "(node=-?[0-9]+ tsp=[0-9,?-]+ pm=(active|suspended|suspending|resuming|unsupported|unknown) live=-?[0-9]+"
+        + "( inhibited=[01?] enabled=[01?] irq=-?[0-9]+ chip=(himax|novatek|unknown))?"
         + "|syn=[0-9]+ button=[0-9]+ down=[0-9]+ pos=[0-9]+ drops=[0-9]+ recovered=[0-9]+ misses=[0-9]+ sent=[0-9]+ rejected=[0-9]+ wheel=[0-9]+)"
+        + "|handoff (unavailable|mismatch|unconfirmed|busy|adopted)|first slot frame us [0-9]+"
+        + "|fallback checks=[0-9]+ held=[0-9]+ frames=[0-9]+ errors=[0-9]+ native=[01]"
         + "|HID (ready|missing|rejected)( us [0-9]+)?)";
     static final String BT = "ikernel: (enter_image pid [0-9]+ /usr/sbin/bluetoothd"
         + "|pid [0-9]+ [(]/usr/sbin/bluetoothd[)] exits, status (0x[0-9a-f]+|[0-9]+)"
@@ -38,6 +42,7 @@ final class Stage implements AutoCloseable {
         + "|controller did not become ready|failed to construct HCI controller|guest client disconnected( [(]sent [0-9]+, guest-cmds [0-9]+)?"
         + "|bluetoothd opened com[.]apple[.]uart[.]sk[.]bluetooth channel"
         + "|stage (peer accepted|HAL initialized|open cancelled|serial open|UART lookup|Skywalk lookup|command sent"
+        + "|H4 (offered|unavailable)|registry (ready|missing)|probe (device tree|serial|module|controller|transport|address|power) (hit|miss)|wake open"
         + "|guest reset complete|version read|LE scan requested|LE advertisement|LE connected|Classic inquiry requested"
         + "|Classic inquiry result|Classic connected|Classic SSP complete|encrypted|disconnected|command threshold|transport error [0-9]+)))";
     private static final String WIFI = "ikernel: (FE Wi-Fi: ((connect|probe) failed errno [0-9]+|peer rejected|handoff failed|invalid request|no join requested|join queued|guest start (with|without) lease|session retained on guest leave|join unavailable|control unavailable"
@@ -46,6 +51,13 @@ final class Stage implements AutoCloseable {
         + "|wifi: guest leave req=(22|29) bytes=[0-9]+|wifi control: power [01]|net uplink: refusing malformed table208 command"
         + "|net uplink: (published )?primary=(none|wifi|cellular|wlan[0-9]+|rmnet_data[0-9]+)( nameservers=[0-9]+)?"
         + "|wifi control: (join done: associated|DHCP acquisition failed|DHCP lease( refused| [0-9]+s(, renew [0-9]+s, rebind [0-9]+s)?)|leave|supplicant died|link down( [(](reason [0-9]+|no carrier)[)])?|join failed(: status [0-9]+ code [0-9]+)?|join could not start(: errno [0-9]+)?|join: no result in [0-9]+ s))";
+    // Restrict matches to process lifecycle records. Skip request URLs, account
+    // fields, search strings and any free-form service output.
+    private static final String STORE_PROCESS = "(/System/Applications/App Store[.]app/Contents/MacOS/App Store"
+        + "|/(System/Library/[A-Za-z0-9_./-]+/|usr/libexec/)(commerce|appstoreagent|storekitagent|appstorecomponentsd|nsurlsessiond|idroid-dns))";
+    private static final String STORE = "ikernel: (enter_image pid [0-9]+ " + STORE_PROCESS
+        + "|pid [0-9]+ [(]" + STORE_PROCESS + "[)] exits, status (0x[0-9a-f]+|[0-9]+)"
+        + "|guest (fault|breakpoint [(]brk[)]) [(]" + STORE_PROCESS + " pid [0-9]+[)]: signal [0-9]+)";
     private static final String INPUT = TOUCH + "|ikernel: (input: first (touch frame from /dev/input/event[0-9]+ sent to guest( us [0-9]+)?|contact detected on /dev/input/event[0-9]+( via slot query)?)"
         + "|input: touchscreen reconnected on /dev/input/event[0-9]+|input: released silent touchscreen on (wake|guest ready)"
         + "|input /dev/input/event[0-9]+ is gone|pen: first pointer frame sent to guest)";
@@ -78,7 +90,7 @@ final class Stage implements AutoCloseable {
     Stage(String apk, boolean rollback, Consumer<String> report) throws IOException {
         this.rollback = rollback;
         list = rollback ? FE7_LIST : Pins.LIST;
-        version = rollback ? "0.1.125-fe7" : "0.1.125-fe14";
+        version = rollback ? "0.1.125-fe7" : "0.1.125-fe15";
         owner = "[ ! -L .fe-owner ] && [ \"$(cat .fe-owner)\" = " + list
             + " ] || { echo 'Existing OneiOS stage left untouched'; exit 2; }\n";
         this.report = report;
@@ -174,9 +186,12 @@ final class Stage implements AutoCloseable {
     // The existing installer replaces runtime/ only. Never remove the guest or scratch directory.
     private String upgrade(String priorList) {
         if (priorList.equals(list)) return "";
-        String undoBluetooth = rollback && (priorList.equals(Pins.LIST) || priorList.equals(FE11_LIST) || priorList.equals(FE12_LIST) || priorList.equals(FE13_LIST))
+        boolean current = priorList.equals(Pins.LIST);
+        String undoJobs = rollback && (current || priorList.equals(FE11_LIST) || priorList.equals(FE12_LIST)
+                || priorList.equals(FE13_LIST) || priorList.equals(FE14_LIST))
             ? "[ ! -L runtime/bin ] && [ ! -L runtime/bin/oneios-tool ] && [ ! -L ikernel-macos-root ] || exit 2\n"
                 + "if [ -f ikernel-macos-root/sbin/launchd ]; then\n"
+                + (current ? " ./runtime/bin/oneios-tool fwprep fe-mac-jobs ikernel-macos-root --disable-storefront\n" : "")
                 + " ./runtime/bin/oneios-tool fwprep fe-mac-jobs ikernel-macos-root --disable-bluetooth\nfi\n"
             : "";
         return "if [ -f .fe-owner ] && [ ! -L .fe-owner ] && [ \"$(cat .fe-owner)\" = " + priorList
@@ -187,7 +202,7 @@ final class Stage implements AutoCloseable {
             + "[ ! -L runtime ] && [ ! -L config/xnuhost.conf ] && [ ! -L .fe-installed ] || exit 2\n"
             + ("(cd runtime && sha256sum -c ../runtime.sha256)\ncmp config/xnuhost.conf "
                + "runtime/lib/x520.conf\n")
-            + undoBluetooth + "echo 'Updating FE runtime'\n[ ! -L .fe-owner.next ]\necho " + list
+            + undoJobs + "echo 'Updating FE runtime'\n[ ! -L .fe-owner.next ]\necho " + list
             + " > .fe-owner.next\n"
             + "if [ -f .fe-installed ]; then mv -f .fe-installed .fe-previous; fi\n"
             + "mv -f .fe-owner.next .fe-owner\nfi\n";
@@ -196,10 +211,10 @@ final class Stage implements AutoCloseable {
         String fresh = "if [ ! -e \"$s\" ] && [ ! -L \"$s\" ]; then\n"
                 + " if pidof xnuhost ikernel >/dev/null; then exit 2; fi\n"
                 + " mkdir -m 700 \"$s\"\n" + ENTER + " echo " + list + " > .fe-owner\nfi\n";
-        String migrate = rollback ? upgrade(Pins.LIST) + upgrade(FE8_LIST) + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST) + upgrade(FE12_LIST) + upgrade(FE13_LIST)
+        String migrate = rollback ? upgrade(Pins.LIST) + upgrade(FE8_LIST) + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST) + upgrade(FE12_LIST) + upgrade(FE13_LIST) + upgrade(FE14_LIST)
                 : upgrade(FE2_LIST) + upgrade(FE3_LIST) + upgrade(FE4_LIST) + upgrade(FE5_LIST)
                 + upgrade(FE6_PREVIEW_LIST) + upgrade(FE6_LIST) + upgrade(FE7_LIST) + upgrade(FE8_LIST)
-                + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST) + upgrade(FE12_LIST) + upgrade(FE13_LIST);
+                + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST) + upgrade(FE12_LIST) + upgrade(FE13_LIST) + upgrade(FE14_LIST);
         String status = run(ROOT + (rollback ? "" : fresh) + ENTER + IDLE + migrate + owner
                 + "if [ -e .fe-installed ]; then echo '@@INSTALLED'; fi\necho '@@STAGE'",
             "@@STAGE");
@@ -246,7 +261,8 @@ final class Stage implements AutoCloseable {
     void check() throws Exception {
         run(paired + IDLE + "[ ! -L runtime ] && [ ! -L runtime/bin ] && [ ! -L ikernel-macos-root ] || exit 2\n"
             + verify("runtime/bin/oneios-tool", Objects.requireNonNull(files.get("bin/oneios-tool")))
-            + "./runtime/bin/oneios-tool fwprep fe-mac-jobs ikernel-macos-root\necho @@JOBS", "@@JOBS");
+            + "./runtime/bin/oneios-tool fwprep fe-mac-jobs ikernel-macos-root\n"
+            + "./runtime/bin/oneios-tool fwprep fe-mac-jobs ikernel-macos-root --storefront\necho @@JOBS", "@@JOBS");
         String result = run(paired + IDLE + "sh ./oneios_switch.sh --check", "PREFLIGHT OK");
         if (!result.contains("FE Vulkan probe OK\n") || !result.contains("Hardware Metal preflight: ok")
             || !result.contains("iKernel macOS root ready") || !result.contains("takeover=untested"))
@@ -265,13 +281,13 @@ final class Stage implements AutoCloseable {
     private void sampleAndSwitch(long versionCode, byte[] request) throws Exception {
         String checked = paired + IDLE + "[ ! -L runtime ] && [ ! -L runtime/bin ] || exit 2\n"
             + verify("runtime/bin/oneios-tool", Objects.requireNonNull(files.get("bin/oneios-tool")));
-        // Finish the read-only sample while One UI still owns the screen, before
-        // starting the one-time handoff timer. Only aggregated counts are stored.
-        run(checked + checkedInput()
-            + "[ ! -L .fe14-touch ] && [ ! -d .fe14-touch ] || exit 2\n"
-            + "tmp=$(mktemp .fe14-touch.XXXXXX)\ntrap 'rm -f \"$tmp\"' EXIT\n"
+        // The helper must already hold its evdev queue during this Android
+        // gesture. Only the aggregate baseline is written to the private stage.
+        String sample = checked + checkedInput()
+            + "[ ! -L .fe15-touch ] && [ ! -d .fe15-touch ] || exit 2\n"
+            + "tmp=$(mktemp .fe15-touch.XXXXXX)\ntrap 'rm -f \"$tmp\"' EXIT\n"
             + "echo '" + TOUCH_PROMPT + "'\n./runtime/bin/xnuhost --fe-touch-sample > \"$tmp\"\n"
-            + "mv -f \"$tmp\" .fe14-touch\ntrap - EXIT\necho @@TOUCH", "@@TOUCH");
+            + "mv -f \"$tmp\" .fe15-touch\ntrap - EXIT\necho @@TOUCH";
         // The helper holds the touchscreen open until the native reader starts.
         // Its only credential input is stdin. The socket holds no data on disk.
         String serve = checked + "if [ -S .fe-wifi-once ] && [ ! -L .fe-wifi-once ]; then unlink .fe-wifi-once; fi\n"
@@ -295,6 +311,7 @@ final class Stage implements AutoCloseable {
             if (!relay.waitFor(10, java.util.concurrent.TimeUnit.SECONDS) || relay.exitValue() != 0)
                 throw new IOException("Session helper did not detach. One UI is still active.");
             report.accept(line.endsWith("touch held") ? "Touchscreen held open" : "Touchscreen hold unavailable");
+            run(sample, "@@TOUCH");
             run(paired + IDLE + "sh " + H + " switch " + versionCode + " 1 takeover ikernel-metal", "@@OK switch");
         } catch (Exception ex) {
             relay.destroy();
@@ -310,6 +327,7 @@ final class Stage implements AutoCloseable {
             + " events 'Wi-Fi and IP configuration' '" + WIFI + "'\n"
             + " events 'Bluetooth daemon and HCI' '" + BT + "'\n"
             + " events 'Finger touch and pen' '" + INPUT + "'\n"
+            + " events 'App Store and system services' '" + STORE + "'\n"
             + " events 'Thermal protection' 'thermal: (BATTERY SAFEGUARD|off [(]no readable thermal sensors[)]"
             + "|[a-z]+( [(]by [a-zA-Z ]+[)])?: case [-0-9.C ]+, SoC [-0-9.C ]+ [(][a-zA-Z0-9_.-]+[)], battery (-|-?[0-9]+[.][0-9] C))'\n";
     }
@@ -325,12 +343,14 @@ final class Stage implements AutoCloseable {
                     + "fi\ndone\n")
                 + "if [ ! -L ikernel-macos-root ] && [ -f ikernel-macos-root/sbin/launchd ]; then\n"
                 + " ./runtime/bin/oneios-tool fwprep fe-mac-jobs ikernel-macos-root --bluetooth-status 2>/dev/null"
-                + " || echo 'Bluetooth job status unavailable'\nfi\n"
+                + " || echo 'Bluetooth job status unavailable'\n"
+                + " ./runtime/bin/oneios-tool fwprep fe-mac-jobs ikernel-macos-root --storefront-status 2>/dev/null"
+                + " || echo 'Storefront status unavailable'\nfi\n"
                 + "echo 'Android at report time'\ngetenforce || true\n"
                 + checkedInput()
                 + "./runtime/bin/xnuhost --fe-touch-state | LC_ALL=C grep -oE '" + TOUCH + "' | head -n 1\n"
-                + "if [ -f .fe14-touch ] && [ ! -L .fe14-touch ]; then echo 'Last switch attempt in One UI'; "
-                + "LC_ALL=C grep -oE '" + TOUCH + "' .fe14-touch | head -n 2; fi\n"
+                + "if [ -f .fe15-touch ] && [ ! -L .fe15-touch ]; then echo 'Last switch attempt in One UI'; "
+                + "LC_ALL=C grep -oE '" + TOUCH + "' .fe15-touch | head -n 2; fi\n"
                 + "f=session/xnuhost.log\nif [ -f \"$f\" ] && [ ! -L \"$f\" ]; then\n"
                 + " echo 'Guest display at startup'\n"
                 + " head -c 4194304 \"$f\" | LC_ALL=C tr -d '\\000' | LC_ALL=C grep -oE 'RB_DISABLE_GPU=[01]' | head -n 1\n"
