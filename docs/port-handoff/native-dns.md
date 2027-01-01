@@ -24,10 +24,13 @@ from another session.
 - Without either selection, Android's `dnsproxyd` owns the lookup, including negative replies.
   Only if its socket cannot be opened or connected does iKernel consult `<root>/../resolv.conf`
   and then `/etc/resolv.conf`, taking the first usable list.
-- Direct DNS tries up to four distinct unicast servers from one file, in order, with a 1.2 second
-  receive deadline per server. Timeouts, truncated answers and transient errors can advance to
-  the next listed server. NXDOMAIN and NOERROR with no A records end the lookup. Exhaustion
-  returns zero addresses. iKernel never adds an external resolver.
+- Direct DNS tries up to four distinct unicast servers from one file in order, with a 1.2 second
+  receive deadline per server. For the [FE16 Mac DNS helper](../../fe/FE16-network.md) with a
+  selected resolver file, a matching truncated UDP reply permits one TCP retry against the
+  same server within that deadline. Other clients still advance on truncation. Timeouts,
+  malformed replies and transient errors can advance to the next listed server. Complete
+  NXDOMAIN and NOERROR replies with no A records end the lookup. Exhaustion clears the
+  address length and returns EAGAIN from the sysctl. iKernel never adds an external resolver.
 
 ## Verification
 

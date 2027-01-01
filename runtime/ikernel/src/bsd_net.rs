@@ -21,6 +21,7 @@ use crate::trap::{copy_in, copy_out, Sys};
 use crate::{bsd_if, kevent, lock, path, shm, vm};
 
 mod delegation;
+mod dns_tcp;
 pub(crate) mod netagent;
 pub(crate) mod netsrc;
 pub(crate) mod policy_session;
@@ -1330,11 +1331,12 @@ fn dns_question_matches(pkt: &[u8], resp: &[u8]) -> bool {
 enum DnsOutcome {
     Answers,
     AuthoritativeEmpty, // NOERROR with 0 A records or NXDOMAIN
-    RetryNext,          // malformed, TC, SERVFAIL, REFUSED, etc.
+    Truncated,          // matching reply with TC, never consume partial answers
+    RetryNext,          // malformed, SERVFAIL, REFUSED, etc.
 }
 
 fn dns_parse_response(pkt: &[u8], resp: &[u8], out: &mut [u8], len: &mut usize) -> DnsOutcome {
-    if resp.len() < 12 {
+    if pkt.len() < 12 || resp.len() < 12 {
         return DnsOutcome::RetryNext;
     }
     if resp[0] != pkt[0] || resp[1] != pkt[1] {
@@ -1346,12 +1348,12 @@ fn dns_parse_response(pkt: &[u8], resp: &[u8], out: &mut [u8], len: &mut usize) 
     if resp[2] & 0x78 != 0 {
         return DnsOutcome::RetryNext; // OPCODE must be QUERY (0)
     }
-    if resp[2] & 0x02 != 0 {
-        return DnsOutcome::RetryNext; // TC truncated
-    }
     let qd = u16::from_be_bytes([resp[4], resp[5]]);
     if qd != 1 || !dns_question_matches(pkt, resp) {
         return DnsOutcome::RetryNext;
+    }
+    if resp[2] & 0x02 != 0 {
+        return DnsOutcome::Truncated;
     }
     let rcode = resp[3] & 0x0f;
     if rcode == 3 {
@@ -1720,6 +1722,7 @@ fn resolve4_linux_dns(
     mut name: &[u8],
     out: &mut [u8],
     servers: &[SocketAddr],
+    mac_helper: bool,
     mut exchange: impl FnMut(SocketAddr, &[u8], &mut [u8]) -> Option<usize>,
 ) -> Option<usize> {
     // A fully qualified name can have a final dot after its 253 characters.
@@ -1740,6 +1743,9 @@ fn resolve4_linux_dns(
     }
 
     if servers.is_empty() {
+        if mac_helper {
+            dns_tcp::Event::Unavailable.note();
+        }
         return None;
     }
     let mut txid_bytes = [0u8; 2];
@@ -1750,13 +1756,31 @@ fn resolve4_linux_dns(
     let qlen = dns_build_query(name, u16::from_ne_bytes(txid_bytes), &mut pkt)?;
     let query = &pkt[..qlen];
     for &server in servers {
+        let started = mac_helper.then(std::time::Instant::now);
         let mut resp = [0u8; 512];
         let Some(n) = exchange(server, query, &mut resp) else { continue };
         let mut written = 0;
         match dns_parse_response(query, &resp[..n], out, &mut written) {
-            DnsOutcome::Answers | DnsOutcome::AuthoritativeEmpty => return Some(written),
+            DnsOutcome::Answers | DnsOutcome::AuthoritativeEmpty => {
+                if mac_helper {
+                    use dns_tcp::Event;
+                    if written == 0 { Event::Negative } else { Event::Answer }.note();
+                }
+                return Some(written);
+            }
+            DnsOutcome::Truncated => {
+                if let Some(start) = started {
+                    let deadline = start + std::time::Duration::from_millis(DNS_TIMEOUT_MS);
+                    if let Some(n) = dns_tcp::retry(server, query, out, deadline) {
+                        return Some(n);
+                    }
+                }
+            }
             DnsOutcome::RetryNext => {}
         }
+    }
+    if mac_helper {
+        dns_tcp::Event::Unavailable.note();
     }
     None
 }
@@ -1938,7 +1962,11 @@ pub fn resolve4(a: &[u64]) -> Sys {
         |out| unsafe { resolve4_android_dnsproxyd(name, out) },
         |out, selected| {
             let servers = dns_servers(selected, Path::new(OsStr::from_bytes(path::root().to_bytes())));
-            resolve4_linux_dns(name, out, &servers, dns_exchange)
+            // SAFETY: g_exe_path is populated before guest code starts.
+            let mac_helper = selected.is_some()
+                && crate::identity::mac()
+                && unsafe { &*crate::g_exe_path.get() }.starts_with(b"/usr/libexec/idroid-dns\0");
+            resolve4_linux_dns(name, out, &servers, mac_helper, dns_exchange)
         },
     ) else {
         // The length was cleared before the lookup. A transient upstream failure
@@ -8319,11 +8347,11 @@ mod tests {
         assert_eq!(len, 8);
         assert_eq!(out, [93, 184, 216, 34, 1, 2, 3, 4]);
 
-        // Truncated (TC=1) or SERVFAIL must signal RetryNext; NXDOMAIN signals AuthoritativeEmpty.
+        // Only a matching TC=1 response may trigger a same-peer TCP retry.
         let mut bad = resp.clone();
         bad[2] |= 0x02;
         let mut bad_len = 0;
-        assert_eq!(dns_parse_response(&pkt[..qlen], &bad, &mut out, &mut bad_len), DnsOutcome::RetryNext);
+        assert_eq!(dns_parse_response(&pkt[..qlen], &bad, &mut out, &mut bad_len), DnsOutcome::Truncated);
         assert_eq!(bad_len, 0);
 
         let mut servfail = resp.clone();
@@ -8418,7 +8446,7 @@ mod tests {
                 |_| panic!("configured DNS cannot fall through to Android"),
                 |out, path| {
                     assert_eq!(path, selected);
-                    resolve4_linux_dns(name, out, &servers, |server, query, resp| {
+                    resolve4_linux_dns(name, out, &servers, true, |server, query, resp| {
                         attempts.push(server);
                         if server == servers[0] {
                             return None; // First peer timed out.
@@ -8462,7 +8490,7 @@ mod tests {
         let servers = parse_resolv_conf_servers(b"nameserver 192.0.2.1\nnameserver 192.0.2.2\nnameserver 192.0.2.3\n");
         for rcode in [0, 3] {
             let mut attempts = Vec::new();
-            let result = resolve4_linux_dns(b"example.test", &mut [0; 4], &servers, |server, query, resp| {
+            let result = resolve4_linux_dns(b"example.test", &mut [0; 4], &servers, true, |server, query, resp| {
                 attempts.push(server);
                 if attempts.len() == 1 {
                     return None;
@@ -8514,7 +8542,7 @@ mod tests {
             (retried, sender == client)
         });
         let mut out = [0; 4];
-        let result = resolve4_linux_dns(b"example.test", &mut out, &servers, dns_exchange);
+        let result = resolve4_linux_dns(b"example.test", &mut out, &servers, true, dns_exchange);
         assert_eq!(worker.join().unwrap(), (true, true));
         assert_eq!(result, Some(4));
         assert_eq!(out, [192, 0, 2, 42]);
@@ -8555,7 +8583,7 @@ mod tests {
                 primary.send_to(&packet[..n], sender).unwrap();
                 primary
             });
-            let result = resolve4_linux_dns(b"example.test", &mut [0; 4], &servers, dns_exchange);
+            let result = resolve4_linux_dns(b"example.test", &mut [0; 4], &servers, true, dns_exchange);
             assert_eq!(result, Some(0));
             for socket in [worker.join().unwrap(), secondary] {
                 socket.set_nonblocking(true).unwrap();
@@ -8582,7 +8610,7 @@ mod tests {
             listener.send_to(&packet[..n + rr.len()], sender).unwrap();
         });
         let mut out = [0; 4];
-        let result = resolve4_linux_dns(b"example.test", &mut out, &[server, server], dns_exchange);
+        let result = resolve4_linux_dns(b"example.test", &mut out, &[server, server], true, dns_exchange);
         worker.join().unwrap();
         assert_eq!(result, Some(4));
         assert_eq!(out, [192, 0, 2, 42]);
@@ -8592,7 +8620,7 @@ mod tests {
     fn dns_short_answer_does_not_publish_partial_data_or_stop_retry() {
         let servers = parse_resolv_conf_servers(b"nameserver 192.0.2.1\nnameserver 192.0.2.2\n");
         let mut out = [0; 4];
-        let result = resolve4_linux_dns(b"example.test", &mut out, &servers, |server, query, resp| {
+        let result = resolve4_linux_dns(b"example.test", &mut out, &servers, true, |server, query, resp| {
             let short = server == servers[0];
             resp[..query.len()].copy_from_slice(query);
             resp[2] = 0x81;
