@@ -7,6 +7,8 @@ hooks file checked against the pinned plug-in source; **not run in a guest**.
 
 ## Native macOS compositor
 
+On SM-X520 the [motion timing guide](../fe/FE16-display.md) separates guest SwapEnd, KMS commit, GPU completion and placement timing. Connection shutdown calculates percentiles after releasing the scanout buffers.
+
 See the [FE16 GPULink notes](../fe/FE16-rpc.md) for the corresponding iKernel client changes, host regressions and protocol constraints.
 
 FE16 reuses small reply buffers on the Rust host. The request waiter takes the connection's empty allocation only after the previous send. A lifecycle reply goes back into that buffer and the host inspects the full result before applying the caller's limit. A cached pipeline refusal needs one copy into the outgoing reply. Sequence and object identifiers are updated there so a short reply leaves the cached entry intact.

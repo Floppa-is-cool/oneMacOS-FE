@@ -20,6 +20,7 @@ pub mod codec_link;
 pub mod color_transform;
 pub mod control_link;
 pub mod devices;
+mod fe_motion;
 pub mod gnss_link;
 mod gpu_warmup;
 pub mod haptic;

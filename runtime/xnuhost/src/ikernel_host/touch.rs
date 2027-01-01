@@ -1524,6 +1524,7 @@ fn read_main(
         if fds.last().is_some_and(|p| p.revents != 0) {
             if let Some(counts) = &evidence {
                 logi!("ikernel: FE touch summary {}", counts);
+                logi!("ikernel: FE touch startup reports={}", counts.startup);
                 fe::snapshot("summary", &input.devices);
             }
             if let Some(f) = &fallback {
@@ -1599,6 +1600,13 @@ fn read_main(
                             }
                             Some(state)
                         };
+                        if direct_mouse
+                            && evidence.as_mut().is_some_and(|counts| {
+                                counts.before_display(crate::session::is_guest_ready(), t, e, &mut snapshot)
+                            })
+                        {
+                            continue;
+                        }
                         let double = taps.forward(t, e, eligible, &mut snapshot, |frame| {
                             let sent = panel.send(frame);
                             if let Some(counts) = &mut evidence {
@@ -1694,7 +1702,10 @@ fn read_main(
                     taps = AodTaps::Idle;
                     let release = t.disconnect(xh_core::time::monotonic_ns());
                     if !release.is_empty() {
-                        panel.send(release);
+                        let sent = panel.send(release);
+                        if let Some(counts) = &mut evidence {
+                            counts.delivery(release, sent);
+                        }
                     }
                 }
             }

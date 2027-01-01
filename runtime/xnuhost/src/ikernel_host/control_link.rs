@@ -223,6 +223,22 @@ fn keyed_number(text: &str, key: &str) -> Option<u64> {
     text.lines().find_map(|line| line.strip_prefix(key)?.split_whitespace().next()?.parse().ok())
 }
 
+// Use the control worker's existing host snapshot. No new sensor, timer,
+// procfs reads or logging on the frame and input paths.
+fn fe_load(now_us: u64, cpu: &Cpu, memory: &Memory, thermal: &Thermal) -> String {
+    let deci = |x: Option<f64>| x.map_or(-1, |v| (v * 10.0).round() as i32);
+    format!(
+        "ikernel: FE load us={} input={} cpu_permille={} used_mib={} case_dc={} cell_dc={} soc_dc={}",
+        now_us,
+        super::fe_motion::activity(now_us),
+        deci(cpu.total_pct),
+        memory.used_mib.map_or(-1, |v| v as i64),
+        deci(thermal.case_c),
+        deci(thermal.battery_c),
+        deci(thermal.soc_c)
+    )
+}
+
 fn busy(previous: &[(u64, u64)], now: &[(u64, u64)], cpus: impl Iterator<Item = usize>) -> Option<f64> {
     let (used, all) = cpus
         .filter_map(|i| {
@@ -1391,6 +1407,8 @@ fn monitor(
     let mut on_restart = on_restart;
     let started = Instant::now();
     let mut host = HostSample::new(host_root);
+    let fe = matches!(device, "SM-X520" | "galaxy-tab-s10-fe-wifi");
+    let mut last_load: Option<Instant> = None;
     let mut log_tail = LogTail::for_host_root(host_root);
     // SAFETY: _SC_PAGESIZE takes no additional arguments.
     let page_kib = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1024) as u64 / 1024;
@@ -1492,6 +1510,11 @@ fn monitor(
                         battery_pct: reports.thermal.battery_pct.or(host.battery_pct),
                         battery_ma: reports.thermal.battery_ma.or(host.battery_ma),
                     };
+                    if fe && last_load.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5)) {
+                        last_load = Some(now);
+                        let us = xh_core::time::monotonic_ns() / 1000;
+                        xh_core::logi!("{}", fe_load(us, &host.cpu, &host.memory, &thermal));
+                    }
                     let privacy_display = read_privacy_display(host_root, device);
                     let pen_button = pen_button();
                     let touch_rotate = touch_rotate();
@@ -2342,6 +2365,17 @@ mod tests {
         atomic_write(&run_dir, REQUEST, b"return\n").unwrap();
         received.recv_timeout(Duration::from_secs(3)).unwrap();
         link.stop();
+    }
+
+    #[test]
+    fn x520_load_units_and_unavailable_readings() {
+        let cpu = Cpu { total_pct: Some(50.42), ..Cpu::default() };
+        let mem = Memory { used_mib: Some(4182), ..Memory::default() };
+        let thermal = Thermal { case_c: Some(31.7), battery_c: Some(25.4), ..Thermal::default() };
+        assert_eq!(
+            fe_load(0, &cpu, &mem, &thermal),
+            "ikernel: FE load us=0 input=other cpu_permille=504 used_mib=4182 case_dc=317 cell_dc=254 soc_dc=-1"
+        );
     }
 
     #[test]

@@ -1,5 +1,7 @@
 # The booter: xnuhost and the loader
 
+The [FE16 tablet reader](../fe/FE16-display.md) drains contacts started on the splash before forwarding a new desktop press. Its motion samples use the existing evdev and KMS clocks. CPU, memory and temperature samples reuse the control worker's data.
+
 The FE16 scanout receiver keeps a single retry deadline while KMS is busy without a waitable fence. New packets no longer restart the backoff. See [GPU timing](gpu.md#native-macos-compositor).
 
 For [FE15 on SM-X520](../fe/FE15-touch.md), the detached helper opens a nonblocking, read-only panel descriptor before the Android gesture. xnuhost can adopt that same queue through the existing root-only session socket. The gesture is discarded before native input begins. Guest readiness arms a bounded slot check on a silent direct pointer and leaves the original reader open. The switch, ready flag and return watcher are unchanged.

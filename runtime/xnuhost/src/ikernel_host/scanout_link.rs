@@ -771,6 +771,7 @@ struct ShownFrame {
 
 struct PendingFrame {
     transfer: u32,
+    swap_ns: u64,
     buffer: u64,
     seq: u32,
     acquire_fence: Option<OwnedFd>,
@@ -867,6 +868,7 @@ struct Connection {
     busy_retry: BusyRetry,
     flip_err_logged: bool,
     stats: ScanoutStats,
+    motion: super::fe_motion::Cadence,
     kms_owner: Arc<AtomicBool>,
 }
 
@@ -891,6 +893,7 @@ impl Connection {
             busy_retry: BusyRetry::default(),
             flip_err_logged: false,
             stats: ScanoutStats::default(),
+            motion: super::fe_motion::Cadence::default(),
             kms_owner,
         }
     }
@@ -946,6 +949,7 @@ impl Connection {
     }
 
     fn release_all_held(&mut self, backend: &mut dyn ScanoutBackend) {
+        self.motion.boundary();
         if let Some(p) = self.pending.take() {
             let _ = self.send_released(p.buffer, p.seq, 0, p.acquire_fence.as_ref());
             self.retire_forgotten_if_inactive(p.buffer, backend);
@@ -1056,6 +1060,7 @@ impl Connection {
                     }
                 }
                 self.reap_retiring(backend);
+                self.motion.committed(p.swap_ns, now_ns);
                 self.stats.maybe_log(ready.control.as_ref());
                 Ok(())
             }
@@ -1283,9 +1288,13 @@ impl Connection {
                 }
                 // Mailbox: if an older frame is still waiting to commit, skip and release it immediately with its
                 // own acquire fence so the GPU host never overwrites an in-progress draw.
-                if let Some(old) =
-                    self.pending.replace(PendingFrame { transfer, buffer: pkt.buffer, seq: pkt.seq, acquire_fence: fd })
-                {
+                if let Some(old) = self.pending.replace(PendingFrame {
+                    transfer,
+                    swap_ns: pkt.time_ns,
+                    buffer: pkt.buffer,
+                    seq: pkt.seq,
+                    acquire_fence: fd,
+                }) {
                     self.stats.skipped += 1;
                     self.retire_forgotten_if_inactive(old.buffer, backend);
                     self.reap_retiring(backend);
@@ -1340,6 +1349,7 @@ impl Connection {
         for r in self.retiring.drain(..) {
             backend.destroy_buffer(r.buf.fb);
         }
+        self.motion.report();
     }
 }
 
@@ -2698,7 +2708,7 @@ mod tests {
             let dmabuf = dummy_fd();
             let fb = backend.import_buffer(dmabuf.as_raw_fd(), 10, 10, 40, 0, u32::from_le_bytes(*b"AB24"), 0).unwrap();
             c.buffers.insert(id, CachedBuffer { fb, _dmabuf: dmabuf });
-            c.pending = Some(PendingFrame { transfer: 0, buffer: id, seq: id as u32, acquire_fence: None });
+            c.pending = Some(PendingFrame { transfer: 0, swap_ns: 0, buffer: id, seq: id as u32, acquire_fence: None });
             c.try_commit_pending(&mut *backend, true, &mut ready).unwrap();
             if id == 1 {
                 assert_eq!(c.on_screen.as_ref().unwrap().out_fence.as_ref().unwrap().as_raw_fd(), original);

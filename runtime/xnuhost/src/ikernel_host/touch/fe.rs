@@ -41,9 +41,37 @@ pub(super) struct Evidence {
     sent: u64,
     rejected: u64,
     wheel: u64,
+    pub(super) startup: u64,
+    waiting_lift: bool,
+    movement: super::super::fe_motion::Movement,
 }
 
 impl Evidence {
+    // Keep consuming the live evdev stream while the splash is on screen.
+    // A held splash contact must never turn into a button-down on the desktop.
+    pub(super) fn before_display(
+        &mut self,
+        ready: bool,
+        t: &mut Touch,
+        e: &InputEvent,
+        resync: &mut dyn FnMut() -> Option<MtSnapshot>,
+    ) -> bool {
+        if ready && !self.waiting_lift {
+            return false;
+        }
+        self.startup += 1;
+        t.event(e, resync);
+        self.waiting_lift = t.slots.iter().any(|slot| slot.id >= 0);
+        t.pointer_slot = None;
+        for slot in &mut t.slots {
+            slot.sent_id = -1;
+        }
+        if let Some(scroll) = &mut t.scroll {
+            *scroll = Scroll::default();
+        }
+        true
+    }
+
     // No activity, a successful idle slot query and an empty event queue.
     // Do not discard a held contact, partial frame or failed slot query.
     pub(super) fn silent(&self, fd: RawFd, snapshot: Option<MtSnapshot>) -> bool {
@@ -72,6 +100,7 @@ impl Evidence {
     }
 
     pub(super) fn delivery(&mut self, frame: &[u8], sent: bool) {
+        self.movement.record(frame, sent);
         if sent {
             self.sent += 1;
             if frame.get(20..24) == Some(b"IDCR") {
@@ -453,6 +482,29 @@ mod tests {
         let mut t = Touch::with_mode(axis, axis, None, TouchWireMode::TouchMouse { rotate_deg: 90 });
         t.scroll = Some(Scroll::default());
         t
+    }
+
+    #[test]
+    fn x520_splash_contact_cannot_become_a_desktop_drag() {
+        let mut t = mouse();
+        let mut counts = Evidence::default();
+        let syn = InputEvent { kind: EV_SYN, code: SYN_REPORT, ..InputEvent::default() };
+        let id = |t: &mut Touch, value| {
+            t.event(
+                &InputEvent { kind: EV_ABS, code: ABS_MT_TRACKING_ID, value, ..InputEvent::default() },
+                &mut || None,
+            );
+        };
+        id(&mut t, 0);
+        assert!(counts.before_display(false, &mut t, &syn, &mut || None));
+        assert!(counts.before_display(true, &mut t, &syn, &mut || None));
+        id(&mut t, -1);
+        assert!(counts.before_display(true, &mut t, &syn, &mut || None));
+        assert_eq!((counts.startup, counts.sent, counts.rejected), (3, 0, 0));
+        id(&mut t, 1);
+        assert!(!counts.before_display(true, &mut t, &syn, &mut || None));
+        assert_eq!(&t.event(&syn, &mut || None)[20..24], b"IDPT");
+        assert_eq!(t.pointer_slot, Some(0));
     }
 
     fn live(x: i32) -> Option<Sample> {
