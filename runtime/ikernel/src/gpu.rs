@@ -684,6 +684,7 @@ fn is_frame_app_process(path: &[u8]) -> bool {
         || path.starts_with(b"/System/Applications/")
         || path.starts_with(b"/var/containers/Bundle/Application/")
         || path.starts_with(b"/private/var/containers/Bundle/Application/")
+        || crate::threads::foreground_bundle(path)
 }
 
 fn is_wallpaper_producer(path: &[u8]) -> bool {
@@ -852,6 +853,27 @@ fn reply_payload_cap(op: gpulink::Op, struct_out_max: u64) -> usize {
     }
 }
 
+/// Lend IOKit the recvmsg destination until it has packed the inline result
+/// or copied the OOL result to guest memory. A concurrent or nested call can
+/// never see an in-flight packet. Scalar-only calls leave the cache alone.
+pub(crate) fn take_method_reply(struct_out_max: u64) -> Vec<u8> {
+    let cap = reply_payload_cap(gpulink::kMethod, struct_out_max);
+    if cap == 0 {
+        return Vec::new();
+    }
+    let mut bytes = REPLY_SCRATCH.take();
+    bytes.clear();
+    bytes.reserve_exact(cap);
+    bytes
+}
+
+pub(crate) fn recycle_method_reply(mut bytes: Vec<u8>) {
+    if (1..=gpulink::kStructMax as usize).contains(&bytes.capacity()) {
+        bytes.clear();
+        REPLY_SCRATCH.set(bytes);
+    }
+}
+
 /// Take the one optional SCM_RIGHTS descriptor. Even a truncated message can
 /// have installed descriptors in the receiver, including a second FD in the
 /// alignment padding of CMSG_SPACE(sizeof(int)).
@@ -936,7 +958,7 @@ fn exchange(
         bytes.clear();
         let mut scratch = (bytes.capacity() < cap).then(|| REPLY_SCRATCH.take());
         let payload = if let Some(buf) = &mut scratch {
-            buf.reserve(cap);
+            buf.reserve_exact(cap);
             buf.as_mut_ptr()
         } else {
             bytes.as_mut_ptr()
@@ -1009,11 +1031,13 @@ fn blocks_prune_overlapping(blocks: &mut BTreeMap<u64, u64>, offset: u64, size: 
                 break;
             }
         }
-        if n == 0 {
-            break;
-        }
         for &k in &drop_keys[..n] {
             blocks.remove(&k);
+        }
+        // A partial batch exhausted this range. Avoid another tree walk
+        // under g_mem_lock on the common single-block replacement.
+        if n < drop_keys.len() {
+            break;
         }
     }
 }
@@ -2579,6 +2603,13 @@ mod tests {
         assert!(is_frame_app_process(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard"));
         assert!(is_frame_app_process(b"/Applications/Preferences.app/Preferences"));
         assert!(is_frame_app_process(b"/System/Applications/Photos.app/Photos"));
+        assert!(is_frame_app_process(
+            b"/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari"
+        ));
+        assert!(is_frame_app_process(b"/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"));
+        assert!(is_frame_app_process(b"/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock"));
+        assert!(!is_frame_app_process(b"/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/PlugIns/Search.appex/Contents/MacOS/Search"));
+        assert!(!is_frame_app_process(b"/System/Library/CoreServices/Other.app/Contents/MacOS/Other"));
         assert!(is_frame_app_process(b"/var/containers/Bundle/Application/UUID/Game.app/Game"));
         assert!(is_frame_app_process(b"/private/var/containers/Bundle/Application/UUID/App.app/App"));
         assert!(!is_frame_app_process(b"/Applications/PosterBoard.app/PosterBoard"));
@@ -3033,6 +3064,28 @@ mod tests {
     }
 
     #[test]
+    fn rgfx_reply_cache_is_bounded_and_exclusive_through_guest_copy() {
+        REPLY_SCRATCH.set(Vec::new());
+        let mut outer = take_method_reply(u64::MAX);
+        assert_eq!(outer.capacity(), gpulink::kStructMax as usize);
+        outer.extend_from_slice(b"outer");
+        let storage = outer.as_ptr();
+        let mut nested = take_method_reply(128);
+        assert_ne!(storage, nested.as_ptr());
+        nested.extend_from_slice(b"nested");
+        recycle_method_reply(nested);
+        assert_eq!(outer, b"outer");
+        recycle_method_reply(outer);
+        let scalar = take_method_reply(0);
+        assert_eq!(scalar.capacity(), 0);
+        recycle_method_reply(scalar);
+        let small = take_method_reply(16);
+        assert!(small.is_empty());
+        assert_eq!(small.as_ptr(), storage);
+        assert_eq!(REPLY_SCRATCH.take().capacity(), 0);
+    }
+
+    #[test]
     fn gpu_reply_reuses_iokit_storage_and_checks_each_packet_before_exposing_bytes() {
         let mut pair = [-1; 2];
         // SAFETY: socketpair fills both descriptors on success, transferred once to OwnedFd.
@@ -3040,9 +3093,9 @@ mod tests {
             assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, pair.as_mut_ptr()), 0);
             (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1]))
         };
-        let mut bytes = vec![0xaa; 8192];
-        let storage = bytes.as_ptr();
-        REPLY_SCRATCH.set(Vec::new());
+        let initial = vec![0xaa; 8192];
+        let storage = initial.as_ptr();
+        recycle_method_reply(initial);
         // capacity requested, payload sent, payload declared, scalar count, expected result
         for (cap, len, declared, count, valid) in [
             (8192, 8192, 8192, 1, true),
@@ -3063,15 +3116,20 @@ mod tests {
             }
             let rq = gpulink::Request { op: gpulink::kMethod, struct_out_max: cap, ..Default::default() };
             let mut rp = gpulink::Reply::default();
+            let mut bytes = take_method_reply(cap);
+            assert!(bytes.is_empty());
             assert_eq!(exchange(a.as_raw_fd(), &rq, core::ptr::null(), &mut rp, &mut bytes, None), valid);
-            assert_eq!(bytes.as_ptr(), storage);
-            assert_eq!(REPLY_SCRATCH.take().capacity(), 0);
+            if cap != 0 {
+                assert_eq!(bytes.as_ptr(), storage);
+                assert_eq!(REPLY_SCRATCH.take().capacity(), 0);
+            }
             if valid {
                 assert_eq!(rp.out[0], 123);
                 assert_eq!(bytes, vec![0x55; len]);
             } else {
                 assert!(bytes.is_empty());
             }
+            recycle_method_reply(bytes);
         }
     }
 
@@ -3157,6 +3215,21 @@ mod tests {
         assert_eq!(reply_payload_cap(gpulink::kMethod, 5000), 5000);
         assert_eq!(reply_payload_cap(gpulink::kMethod, u64::MAX), gpulink::kStructMax as usize);
         assert_eq!(reply_payload_cap(gpulink::kHello, 0), gpulink::kStructMax as usize);
+    }
+
+    #[test]
+    fn block_map_prunes_full_and_partial_batches_without_touching_neighbors() {
+        for count in [1, 15, 16, 17, 32, 33] {
+            let mut blocks = BTreeMap::new();
+            for offset in 0..count + 2 {
+                blocks_record_mapped(&mut blocks, offset * 4096, 4096);
+            }
+            blocks_record_mapped(&mut blocks, 4096, count * 4096);
+            assert_eq!(blocks.len(), 3);
+            assert!(block_is_mapped(&blocks, 0, 4096));
+            assert!(block_is_mapped(&blocks, 4096, count * 4096));
+            assert!(block_is_mapped(&blocks, (count + 1) * 4096, 4096));
+        }
     }
 
     #[test]

@@ -9154,7 +9154,12 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 inband_out = 4096;
             }
             scalar_out = oscal.len() as u32;
-            let mut obytes = vec![0u8; inband_out as usize];
+            // RGFX initializes only the validated reply prefix. Reuse its
+            // bounded receive storage, including for out-of-line replies.
+            // Other clients can depend on zero-filled inline output.
+            let rgfx = gpu_bundle && cn.type_ == gpu::kBundleClient;
+            let out_max = if ool_addr != 0 && ool_out != 0 { ool_out } else { inband_out as u64 };
+            let mut obytes = if rgfx { gpu::take_method_reply(out_max) } else { vec![0u8; inband_out as usize] };
             let mut surface_scalars;
             let baseband_handle = cn.baseband_handle.load(Ordering::Acquire);
             if baseband_handle != 0 {
@@ -9271,9 +9276,6 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     copy_latest_motion(cn.node, fast_path);
                 }
             } else if gpu_bundle || conforms(&g_nodes()[cn.node as usize], gpu::kServiceClass.to_bytes()) {
-                // gpu::method clears the output and fills it with just the returned bytes.
-                // Reuse the requested inline capacity instead of allocating a second buffer.
-                let out_max = if ool_addr != 0 && ool_out != 0 { ool_out } else { inband_out as u64 };
                 let r = gpu::method(cn.type_, selector, &scalars, &inband, out_max, oscal, &mut obytes);
                 if r != 0 {
                     ilog!(
@@ -9677,6 +9679,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 return true;
             }
             out.method_output(&obytes[..inband_out as usize], &oscal[..scalar_out as usize], ool_written); // ool_output_size
+            if rgfx {
+                gpu::recycle_method_reply(obytes);
+            }
             true
         }
         _ => {

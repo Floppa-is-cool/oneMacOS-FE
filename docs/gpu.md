@@ -7,6 +7,8 @@ hooks file checked against the pinned plug-in source; **not run in a guest**.
 
 ## Native macOS compositor
 
+See the [FE16 GPULink notes](../fe/FE16-rpc.md) for the corresponding iKernel client changes, host regressions and protocol constraints.
+
 FE16 reuses small reply buffers on the Rust host. The request waiter takes the connection's empty allocation only after the previous send. A lifecycle reply goes back into that buffer and the host inspects the full result before applying the caller's limit. A cached pipeline refusal needs one copy into the outgoing reply. Sequence and object identifiers are updated there so a short reply leaves the cached entry intact.
 
 The FE16 Rust GPU host indexes successfully imported surface blocks by offset while the surface mutex is held. Releasing a client's hold checks the current block and ownership in the original table. Refused imports never enter the index. Final release still waits for CPU downloads and the device reply, and quarantines a failed release. The display and fence contract is unchanged. The GPU host tests include an offset reuse after a failed import.
