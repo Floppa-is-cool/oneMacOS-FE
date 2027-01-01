@@ -70,7 +70,11 @@ fn category(key: &[u8]) -> Option<&'static std::ffi::CStr> {
         b"IOBluetoothHCIController" | b"IOBluetoothHostController" | b"IOBluetoothHCIControllerUSBTransport" => {
             c"controller"
         }
-        b"transport-encoding" | b"transport-speed" | b"IOBluetoothHostControllerTransport" => c"transport",
+        b"transport-encoding"
+        | b"transport-speed"
+        | b"IOBluetoothHostControllerTransport"
+        | b"IOBluetoothHostControllerUSBTransport"
+        | b"IOBluetoothHostControllerUARTTransport" => c"transport",
         b"local-mac-address" | b"mac-address-bluetooth0" => c"address",
         b"IOPMrootDomain" => c"power",
         _ => return None,
@@ -89,7 +93,7 @@ pub(super) fn note_match(m: &Value, found: bool) {
     }
     for key in [b"IOProviderClass".as_slice(), b"IOClass", b"IONameMatch", b"IOPathMatch"] {
         if let Some(value) = m.get(key) {
-            note(&value.s, found);
+            record(&value.s, found, true);
         }
     }
 }
@@ -103,19 +107,70 @@ fn daemon() -> bool {
 }
 
 pub(super) fn note(key: &[u8], found: bool) {
+    record(key, found, false);
+}
+
+// FE15's controller miss could be a property lookup, a transport request
+// or a controller-class query. Emit only these exact fixed names, at most
+// once per (name, operation, outcome). Never stringify the guest query.
+const DETAILS: [&std::ffi::CStr; 9] = [
+    c"IOBluetoothHCIController",
+    c"IOBluetoothHostController",
+    c"IOBluetoothHCIControllerUSBTransport",
+    c"IOBluetoothHostControllerUSBTransport",
+    c"IOBluetoothHostControllerTransport",
+    c"IOBluetoothHostControllerUARTTransport",
+    c"IOSerialBSDClient",
+    c"transport-encoding",
+    c"transport-speed",
+];
+const _: () = assert!(DETAILS.len() * 4 <= u64::BITS as usize);
+
+fn detail(key: &[u8], found: bool, matching: bool) -> Option<(u64, &'static std::ffi::CStr)> {
+    let index = DETAILS.iter().position(|name| name.to_bytes() == key)?;
+    let bit = index * 4 + usize::from(matching) * 2 + usize::from(found);
+    Some((1u64 << bit, DETAILS[index]))
+}
+
+fn record(key: &[u8], found: bool, matching: bool) {
     let Some(label) = category(key) else { return };
     if !daemon() {
         return;
     }
+    let status = if found { c"hit" } else { c"miss" };
     if !said_before(REGISTRY ^ hash_bytes(label.to_bytes()).wrapping_shl(2) ^ (u64::from(found) << 1)) {
-        let status = if found { c"hit" } else { c"miss" };
         ilog!(kLaunch, "ikernel: bt: stage probe %s %s", label.as_ptr(), status.as_ptr());
+    }
+    if let Some((bit, name)) = detail(key, found, matching) {
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        if SEEN.load(Ordering::Relaxed) & bit == 0 && SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            let op = if matching { c"match" } else { c"property" };
+            ilog!(kLaunch, "ikernel: bt: stage %s %s %s", op.as_ptr(), name.as_ptr(), status.as_ptr());
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_bluetooth_controller_and_transport_queries_are_distinct_and_bounded() {
+        let mut seen = 0u64;
+        for name in DETAILS {
+            assert!(category(name.to_bytes()).is_some());
+            for hit in [true, false] {
+                for matching in [true, false] {
+                    let (bit, fixed) = detail(name.to_bytes(), hit, matching).unwrap();
+                    assert_eq!(seen & bit, 0);
+                    assert_eq!(name, fixed);
+                    seen |= bit;
+                }
+            }
+        }
+        assert!(detail(b"IOBluetoothHostController peer", false, true).is_none());
+        assert!(detail(b"local-mac-address", true, false).is_none());
+    }
 
     #[test]
     fn macos_bluetooth_h4_is_discoverable_on_imported_mac_tree() {

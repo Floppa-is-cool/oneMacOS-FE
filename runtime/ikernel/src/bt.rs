@@ -74,6 +74,37 @@ pub const kCtlSkId: u32 = 0x4254_0002;
 /// (`/dev/btwake` + `com.apple.uart.sk.bluetooth` Skywalk kernel pipe) instead of internal BTVC simulation.
 pub const kBtEnv: &CStr = c"BT_HCI_TRANSPORT=H4:POSIX";
 
+// drivers/bluetooth/oneios_bt_env.h accepts TRANSPORT:DRIVER[:DEVICE].
+// FE15 did not record any UART lookup. On the FE Mac desktop, name
+// the existing IOSerialBSDClient callout in the optional device field.
+const MAC_CALLOUT_ENV: &CStr = c"BT_HCI_TRANSPORT=H4:POSIX:/dev/cu.bluetooth";
+
+pub(crate) fn daemon_env(path: &CStr, mac: bool) -> &'static CStr {
+    use crate::iokit::{g_panel_height, g_panel_ppi, g_panel_width};
+    let panel = (
+        g_panel_width.load(Ordering::Relaxed),
+        g_panel_height.load(Ordering::Relaxed),
+        g_panel_ppi.load(Ordering::Relaxed),
+    );
+    transport_for(path, mac, panel)
+}
+
+fn transport_for(path: &CStr, mac: bool, panel: (u32, u32, u32)) -> &'static CStr {
+    if mac && panel == (2304, 1440, 249) && path == c"/usr/sbin/bluetoothd" {
+        MAC_CALLOUT_ENV
+    } else {
+        kBtEnv
+    }
+}
+
+pub(crate) fn transport_label(value: Option<&CStr>) -> &'static CStr {
+    match value.map(CStr::to_bytes) {
+        Some(b"H4:POSIX:/dev/cu.bluetooth") => c"callout",
+        Some(b"H4:POSIX") => c"offered",
+        _ => c"unavailable",
+    }
+}
+
 /// Reported UART line speed (3 Mbps, matching `OBT_LINE_SPEED`).
 pub const kLineSpeed: u64 = 3_000_000;
 /// `transport-encoding` published in `IODeviceTree:/bluetooth` so `bluetoothd` passes VM power init.
@@ -106,6 +137,8 @@ pub const TIOCMGET: u32 = 0x4004_746a;
 pub const TIOCMSET: u32 = 0x8004_746d;
 pub const TIOCSDTR: u32 = 0x2000_7479;
 pub const TIOCCDTR: u32 = 0x2000_7478;
+// Darwin arm64 ioss.h: _IOW('T', 2, user_speed_t).
+const IOSSIOSPEED: u32 = 0x8008_5402;
 pub const FIONBIO: u32 = 0x8004_667e;
 pub const FIOASYNC: u32 = 0x8004_667d;
 pub const FIONREAD: u32 = 0x4004_667f;
@@ -1123,6 +1156,8 @@ fn connect_bt_sock(sock_path: &CStr, flags: c_int) -> Result<c_int, c_int> {
 #[derive(Clone, Copy)]
 struct BtFdEntry {
     fd: c_int,
+    // dup and dup2 share an open serial line even after the first fd closes.
+    line: u64,
     // PF_SYSTEM controls must retain their socket identity.
     device: Option<&'static CStr>,
     termios: DarwinBtTermios,
@@ -1133,14 +1168,38 @@ static BT_FDS: Global<Vec<BtFdEntry>> = Global::new(Vec::new());
 static BT_FD_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn register_fd(fd: c_int, device: Option<&'static CStr>) {
+    static NEXT_LINE: AtomicU64 = AtomicU64::new(1);
+    let line = NEXT_LINE.fetch_add(1, Ordering::Relaxed);
     let _hold = Hold::new(&BT_FDS_LOCK);
     // SAFETY: guarded by BT_FDS_LOCK.
     unsafe {
         let v = &mut *BT_FDS.get();
         v.retain(|e| e.fd != fd);
-        v.push(BtFdEntry { fd, device, termios: DarwinBtTermios::default() });
+        v.push(BtFdEntry { fd, line, device, termios: DarwinBtTermios::default() });
         BT_FD_COUNT.store(v.len(), Ordering::Release);
     }
+}
+
+// Apple IOSerialBSDClient applies IOSSIOSPEED to both rates. The H4 line
+// carries packets over a socket. Its termios belongs solely to the guest,
+// never a request to change the Android controller's physical UART.
+fn set_serial_rate(fd: c_int, speed: u64) -> Sys {
+    if speed == 0 || speed > u64::from(u32::MAX >> 1) {
+        return Sys::fail(d::EINVAL_);
+    }
+    let _hold = Hold::new(&BT_FDS_LOCK);
+    // SAFETY: only tracked entries are changed under their lock.
+    let entries = unsafe { &mut *BT_FDS.get() };
+    let Some(entry) = entries.iter().find(|e| e.fd == fd) else { return Sys::fail(d::EBADF_) };
+    if entry.device.is_none() {
+        return Sys::fail(d::ENOTTY_);
+    }
+    let line = entry.line;
+    for e in entries.iter_mut().filter(|e| e.line == line) {
+        e.termios.ispeed = speed;
+        e.termios.ospeed = speed;
+    }
+    Sys::ok(0)
 }
 
 pub fn fd_duplicated(from: c_int, to: c_int) {
@@ -3083,6 +3142,18 @@ pub fn ioctl(fd: c_int, req: u32, arg: u64) -> Option<Sys> {
         return None;
     }
     match req {
+        IOSSIOSPEED if crate::identity::mac() && serial_path(fd).is_some() => {
+            let mut speed = 0u64;
+            if !crate::trap::copy_in(ptr::from_mut(&mut speed).cast(), arg, size_of::<u64>()) {
+                return Some(Sys::fail(d::EFAULT_));
+            }
+            let result = set_serial_rate(fd, speed);
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if result.err == 0 && !LOGGED.swap(true, Ordering::Relaxed) {
+                ilog!(kLaunch, "ikernel: bt: stage serial rate set");
+            }
+            Some(result)
+        }
         TIOCGETA => {
             if !valid_guest_range(arg, size_of::<DarwinBtTermios>() as u64) {
                 return Some(Sys::fail(d::EFAULT_));
@@ -3106,8 +3177,11 @@ pub fn ioctl(fd: c_int, req: u32, arg: u64) -> Option<Sys> {
             let _hold = Hold::new(&BT_FDS_LOCK);
             // SAFETY: guarded by BT_FDS_LOCK.
             unsafe {
-                if let Some(e) = (*BT_FDS.get()).iter_mut().find(|e| e.fd == fd) {
-                    e.termios = t;
+                let entries = &mut *BT_FDS.get();
+                if let Some(line) = entries.iter().find(|e| e.fd == fd).map(|e| e.line) {
+                    for e in entries.iter_mut().filter(|e| e.line == line) {
+                        e.termios = t;
+                    }
                     return Some(Sys::ok(0));
                 }
             }
@@ -3700,6 +3774,59 @@ mod tests {
             assert_eq!(shim.reporting.value, u8::from(status == 0));
             assert!(shim.local_answer(&[H4_COMMAND, 0x5a, 0x0c, 0]).is_none());
         }
+    }
+
+    #[test]
+    fn macos_bluetooth_daemon_gets_only_the_existing_h4_callout() {
+        let daemon = c"/usr/sbin/bluetoothd";
+        let panel = (2304, 1440, 249);
+        assert_eq!(transport_for(daemon, false, panel), kBtEnv);
+        assert_eq!(transport_for(c"/other/bluetoothd", true, panel), kBtEnv);
+        assert_eq!(transport_for(daemon, true, (2304, 1440, 227)), kBtEnv);
+        assert_eq!(transport_for(daemon, true, (1920, 1080, 249)), kBtEnv);
+        let env = transport_for(daemon, true, panel);
+        assert!(env.to_bytes_with_nul().len() <= 64);
+        let value = env.to_bytes_with_nul().strip_prefix(b"BT_HCI_TRANSPORT=").unwrap();
+        assert_eq!(value.strip_prefix(b"H4:POSIX:").unwrap(), kCuDevice.to_bytes_with_nul());
+        assert_eq!(transport_label(Some(CStr::from_bytes_with_nul(value).unwrap())), c"callout");
+        assert_eq!(transport_label(Some(c"H4:POSIX")), c"offered");
+        assert_eq!(transport_label(Some(c"H4:POSIX:/private")), c"unavailable");
+        assert_eq!(transport_label(None), c"unavailable");
+    }
+
+    #[test]
+    fn macos_bluetooth_serial_speed_is_local_to_one_open_line() {
+        let (one, other) = UnixStream::pair().unwrap();
+        let alias = one.try_clone().unwrap();
+        let (a, b, c) = (one.as_raw_fd(), alias.as_raw_fd(), other.as_raw_fd());
+        register_fd(a, Some(kCuDevice));
+        fd_duplicated(a, b);
+        register_fd(c, Some(kCuDevice));
+        let rates = |fd| {
+            let mut t = DarwinBtTermios::default();
+            assert_eq!(ioctl(fd, TIOCGETA, ptr::from_mut(&mut t) as u64), Some(Sys::ok(0)));
+            (t.ispeed, t.ospeed)
+        };
+        assert_eq!(set_serial_rate(b, 115200), Sys::ok(0));
+        assert_eq!(rates(a), (115200, 115200));
+        assert_eq!(rates(c), (kLineSpeed, kLineSpeed));
+        let mut term = DarwinBtTermios::default();
+        term.ispeed = 460800;
+        term.ospeed = 460800;
+        assert_eq!(ioctl(a, TIOCSETA, ptr::from_ref(&term) as u64), Some(Sys::ok(0)));
+        assert_eq!(rates(b), (460800, 460800));
+        assert_eq!(set_serial_rate(a, 0), Sys::fail(d::EINVAL_));
+        assert_eq!(set_serial_rate(a, u64::MAX), Sys::fail(d::EINVAL_));
+        close_fd(a);
+        assert_eq!(rates(b), (460800, 460800));
+        register_fd(a, None);
+        assert_eq!(set_serial_rate(a, 115200), Sys::fail(d::ENOTTY_));
+        assert_eq!(set_serial_rate(b, kLineSpeed), Sys::ok(0));
+        assert_eq!(rates(b), (kLineSpeed, kLineSpeed));
+        for fd in [a, b, c] {
+            close_fd(fd);
+        }
+        assert_eq!(set_serial_rate(c, kLineSpeed), Sys::fail(d::EBADF_));
     }
 
     #[test]
