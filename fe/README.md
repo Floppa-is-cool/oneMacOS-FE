@@ -1,6 +1,6 @@
 # OneMacOS-FE
 
-**FE14 by Mayo is experimental and unbooted.** Read the [installation and recovery guide](FE14.md) and [build instructions](FE14-build.md). The latest owner report supersedes the earlier touch result below. FE14 keeps the direct pointer and adds two-finger scrolling on the Samsung tablet. The new package and earlier APKs share the same guest and runtime.
+**FE15 by Mayo is experimental and unbooted.** Read the [installation and recovery guide](FE15.md) and [build instructions](FE15-build.md). The FE14 tablet saw Android touch events and no native finger events. FE15 updates the FE14 controller, keeps the existing guest and addresses touch, Bluetooth discovery and blank storefront pages. Earlier test results below are build-specific.
 
 **Experimental native ARM64 iKernel port for SM-X520 Wi-Fi.** The FE 12 tablet run confirmed finger input and an in-place return to One UI. Wi-Fi lost its uplink after DHCP and the Bluetooth daemon did not start. Internet access, BLE and desktop lag remain open. See [FE 13 installation and recovery](FE13.md), [FE 12 notes](FE12.md), [FE 11 development notes](FE11.md) and [earlier tablet results](../HANDOVER.md). For FE 7 see [device instructions](HARDWARE.md), [build instructions](BUILD.md) and [host results](REPORT.md).
 

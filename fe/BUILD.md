@@ -1,4 +1,6 @@
 # Building the FE 7 app with the paired 0.1.125-fe7 runtime
+> For FE15 use the [FE15 build guide](FE15-build.md) with its pinned FE14 assets.
+>
 > For FE14 use the [FE14 build guide](FE14-build.md) with its pinned FE13 assets.
 >
 > For FE 12 use [the build and rollback instructions](FE12.md#build).

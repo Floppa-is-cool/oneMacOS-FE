@@ -1,5 +1,9 @@
 # OneMacOS-FE handover
 
+## FE15 trial
+
+The [FE14 result and FE15 procedure](fe/FE15.md) cover Android 17 X520XXUBDZJA. The first open and both reopens were silent after an active Android sample. Compare the retained panel queue with live slots and IRQ activity. The Mac Bluetooth daemon started without a recorded transport open. Confirm H4 discovery and HCI on the tablet. Test public App Store pages independently of Safari. FE15 updates FE14 in place and retains FE7 rollback. It is unbooted.
+
 ## FE14 trial
 
 The last report described a Wi-Fi drop, no Bluetooth and no finger input. FE13 is the assumed version. Use the [FE14 tablet checklist](fe/FE14.md) to compare a transient carrier reading with a real loss, follow Bluetooth from the Mac daemon to HCI events and locate missing touches between evdev and the Mac queue. Keep prior reports until the comparison is complete.
