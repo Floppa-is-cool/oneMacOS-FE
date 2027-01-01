@@ -7,6 +7,8 @@ hooks file checked against the pinned plug-in source; **not run in a guest**.
 
 ## Native macOS compositor
 
+FE16 fixes a retry timing bug in the zero-copy scanout receiver. A busy KMS commit with no outstanding fence gets the existing 8 ms backoff measured from the first wait. New mailbox frames can supersede an older pending frame without postponing the retry. An outstanding fence still controls the retry directly. Linux mailbox and fence fixtures passed. FE15's timing excerpt does not establish that this path caused any particular stall.
+
 iKernel and its GPU host classify `WindowServer` as a compositor at exec, on QoS workers and when a GPU client connects. This uses the existing normal CFS compositor profile. The native queue priority follows the deadline submission switch. See the [SM-X520 checks](../fe/FE11.md) for timing evidence to collect.
 
 The IOKit method path keeps up to 16 scalar values on the stack. GPULink can receive the header and payload directly into separate buffers in a single `recvmsg`. The current request bounds the payload even if a reused allocation is larger. Single control submissions borrow their request until the ring has its own copy. The GPU host checks the entire batch before posting. It scans for tracked queue destruction under one client lock per run and releases that lock before waiting for ring space. Contiguous runs that fit use one copy and fresh sequence numbers. Ring wrap and backpressure retain the record-by-record path.

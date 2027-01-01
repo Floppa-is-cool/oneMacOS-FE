@@ -53,6 +53,22 @@ pub const FLAG_RELEASE_FENCE: u32 = 1 << 0;
 /// Bound on waiting for the restore/blank KMS fence at wake before committing the waiting frame anyway.
 const BLANK_FENCE_WAIT_MS: i32 = 100;
 
+// With no outstanding fence, a busy flip gets an 8 ms backoff. An earlier
+// wakeup (including a replacement mailbox frame) must not restart that delay.
+#[derive(Default)]
+struct BusyRetry(Option<std::time::Instant>);
+
+impl BusyRetry {
+    fn timeout(&mut self, now: std::time::Instant) -> i32 {
+        let deadline = self.0.get_or_insert_with(|| now + std::time::Duration::from_millis(8));
+        deadline.saturating_duration_since(now).as_nanos().div_ceil(1_000_000) as i32
+    }
+
+    fn due(&self, now: std::time::Instant) -> bool {
+        self.0.is_some_and(|deadline| now >= deadline)
+    }
+}
+
 /// True when an unsignaled blank/restore fence has blocked the first frame for the whole wait.
 fn blank_wait_expired(start: Option<std::time::Instant>, now: std::time::Instant) -> bool {
     start.is_some_and(|t| now.duration_since(t) >= std::time::Duration::from_millis(BLANK_FENCE_WAIT_MS as u64))
@@ -848,6 +864,7 @@ struct Connection {
     /// While unsignaled, the first post-unlock frame waits in `pending` until this blank boundary retires.
     blank_fence: Option<OwnedFd>,
     waiting_busy: bool,
+    busy_retry: BusyRetry,
     flip_err_logged: bool,
     stats: ScanoutStats,
     kms_owner: Arc<AtomicBool>,
@@ -871,6 +888,7 @@ impl Connection {
             pending: None,
             blank_fence: None,
             waiting_busy: false,
+            busy_retry: BusyRetry::default(),
             flip_err_logged: false,
             stats: ScanoutStats::default(),
             kms_owner,
@@ -1048,6 +1066,7 @@ impl Connection {
                 self.stats.ebusy += 1;
                 self.pending = Some(p);
                 self.waiting_busy = true;
+                self.busy_retry = BusyRetry::default();
                 Ok(())
             }
             Err(e) => {
@@ -1606,14 +1625,14 @@ fn receiver_main(
                         if let Some(frame) = c.on_screen.as_mut() {
                             frame.fence_signaled = true;
                         }
-                        timeout_ms = 8;
+                        timeout_ms = c.busy_retry.timeout(std::time::Instant::now());
                     } else {
                         fence_slot = Some(nfds);
                         fds[nfds] = libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 };
                         nfds += 1;
                     }
                 } else {
-                    timeout_ms = 8;
+                    timeout_ms = c.busy_retry.timeout(std::time::Instant::now());
                 }
             }
             if c.pending.is_some() {
@@ -1780,7 +1799,9 @@ fn receiver_main(
                 let ready_ev = fds[idx].revents != 0;
                 (ready_ev, ready_ev)
             }
-            None => (r == 0 && conn.as_ref().is_some_and(|c| c.waiting_busy), false),
+            None => {
+                (conn.as_ref().is_some_and(|c| c.waiting_busy && c.busy_retry.due(std::time::Instant::now())), false)
+            }
         };
         if retry_busy {
             let mut drop_conn = None;
@@ -1817,6 +1838,23 @@ fn receiver_main(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mailbox_replacements_do_not_defer_a_busy_retry_or_skip_its_backoff() {
+        let start = std::time::Instant::now();
+        let at = |us| start + std::time::Duration::from_micros(us);
+        let mut retry = BusyRetry::default();
+        assert!(!retry.due(start));
+        for (elapsed, remaining) in [(0, 8), (2_000, 6), (5_001, 3), (7_999, 1)] {
+            assert_eq!(retry.timeout(at(elapsed)), remaining);
+            assert!(!retry.due(at(elapsed)));
+        }
+        assert!(retry.due(at(8_000)));
+        assert_eq!(retry.timeout(at(8_100)), 0);
+        retry = BusyRetry::default();
+        assert_eq!(retry.timeout(at(8_100)), 8);
+        assert!(!retry.due(at(8_100)));
+    }
 
     #[test]
     fn pitch_width_exynos() {

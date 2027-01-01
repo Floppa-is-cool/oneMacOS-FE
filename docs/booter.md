@@ -1,5 +1,7 @@
 # The booter: xnuhost and the loader
 
+The FE16 scanout receiver keeps a single retry deadline while KMS is busy without a waitable fence. New packets no longer restart the backoff. See [GPU timing](gpu.md#native-macos-compositor).
+
 For [FE15 on SM-X520](../fe/FE15-touch.md), the detached helper opens a nonblocking, read-only panel descriptor before the Android gesture. xnuhost can adopt that same queue through the existing root-only session socket. The gesture is discarded before native input begins. Guest readiness arms a bounded slot check on a silent direct pointer and leaves the original reader open. The switch, ready flag and return watcher are unchanged.
 
 On the [FE14 tablet trial](../fe/FE14-touch.md), two standalone commands read the Samsung touchscreen. The launcher calls `--fe-touch-sample` before the relay starts and `--fe-touch-state` at report time. Both exit before session startup. A watch on the session directory wakes the input thread for one guarded check of an idle reader when the existing ready flag changes. The watchdog and the ready rule stay unchanged.
