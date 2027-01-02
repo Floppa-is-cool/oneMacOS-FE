@@ -31,6 +31,8 @@ public final class TrialUpgrade {
         ZipFile zip = (ZipFile)zipField.get(stage);
         var pin = Stage.class.getDeclaredField("list");
         pin.setAccessible(true);
+        var prior13 = Stage.class.getDeclaredField("FE13_LIST");
+        prior13.setAccessible(true);
         var list = (ZipEntry)entry.invoke(stage, "runtime.sha256");
         if (!hash(zip.getInputStream(list)).equals(pin.get(stage)))
             throw new AssertionError(list.getName());
@@ -72,6 +74,7 @@ public final class TrialUpgrade {
             "ikernel: bt: stage probe controller miss", "ikernel: bt: stage wake open",
             "ikernel: input: released silent touchscreen on wake",
             "FE touch ready node=10 tsp=1 pm=unsupported live=0 inhibited=0 enabled=? irq=173 chip=himax",
+            "ikernel: side key: lock shortcut sent", "ikernel: side key: brightness 50%",
             "FE touch handoff adopted",
             "FE touch fallback checks=31 held=3 frames=2 errors=0 native=0",
             "FE touch first slot frame us 19",
@@ -94,23 +97,30 @@ public final class TrialUpgrade {
 
     public static void main(String[] args) throws Exception {
         reportFixture();
+        if (!Stage.failureMessage("PREFLIGHT REFUSED: battery at 28% and not charging", 2).contains("30%")
+            || !Stage.failureMessage("Temporary root required", 2).contains("root access")
+            || Stage.failureMessage("unknown", 2).contains("root"))
+            throw new AssertionError("Preflight cause misreported");
         var upgrade = Stage.class.getDeclaredMethod("upgrade", String.class);
         upgrade.setAccessible(true);
-        var pin = Stage.class.getDeclaredField("FE15_LIST");
+        var pin = Stage.class.getDeclaredField("FE16_LIST");
         pin.setAccessible(true);
+        var prior13 = Stage.class.getDeclaredField("FE13_LIST");
+        prior13.setAccessible(true);
         String previous;
         try (ZipFile zip = new ZipFile(args[0]);
              InputStream list = zip.getInputStream(zip.getEntry("assets/fe/runtime.sha256"))) {
             previous = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(list.readAllBytes()));
         }
-        if (!previous.equals(pin.get(null)) || previous.equals(Pins.LIST))
-            throw new AssertionError("Expected distinct FE 15 and FE 16 manifests");
+        boolean storefront = previous.equals(pin.get(null));
+        if ((!storefront && !previous.equals(prior13.get(null))) || previous.equals(Pins.LIST))
+            throw new AssertionError("Expected FE 13 or 16 and a distinct FE 17 manifest");
         for (boolean old : new boolean[]{false, true}) {
             try (Stage s = new Stage(args[1], old, ignored -> {})) {
                 verifyAssets(s);
                 String script = (String)upgrade.invoke(s, previous);
-                if (script.contains("--disable-bluetooth") != old || script.contains("--disable-storefront") != old)
-                    throw new AssertionError("FE15 rollback must undo both generated jobs");
+                if (script.contains("--disable-bluetooth") != old || script.contains("--disable-storefront") != (old && storefront))
+                    throw new AssertionError("Rollback must undo only the jobs supported by this runtime");
                 var earlier = Stage.class.getDeclaredField("FE14_LIST");
                 earlier.setAccessible(true);
                 String legacy = (String)upgrade.invoke(s, earlier.get(null));
@@ -120,7 +130,7 @@ public final class TrialUpgrade {
                 if (old) {
                     String restore = (String)upgrade.invoke(s, Pins.LIST);
                     if (!restore.contains("--disable-storefront") || !restore.contains("--disable-bluetooth"))
-                        throw new AssertionError("FE16 rollback must undo both generated jobs");
+                        throw new AssertionError("FE17 rollback must undo both generated jobs");
                     Files.writeString(Path.of("restore.sh"), "set -eu\n" + restore);
                 }
             }

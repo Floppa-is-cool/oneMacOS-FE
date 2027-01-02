@@ -28,6 +28,7 @@ final class Stage implements AutoCloseable {
     private static final String FE13_LIST = "df74a0068c66c008776b70b6b0291cc455341d65534249be7bfa059977162f8d";
     private static final String FE14_LIST = "65e03e2d760dd3736df93648434cf781ffe4398d19cf74c8a02cd158743b4493";
     private static final String FE15_LIST = "5e674f70b1dcd1d440b6141a5ad3f4e0af226cb8cbcbd5cdba9d5ad201e8f250";
+    private static final String FE16_LIST = "a37ccb433b260940fd62637e96f35da13a85a29cd0a6954c665d792de5704d3d";
     static final String TOUCH_PROMPT = "Slide a bare finger for 4 seconds, then lift. Keep the S Pen away.";
     static final String TOUCH = "FE touch ((before|android|open|ready|resume|summary|after) "
         + "(node=-?[0-9]+ tsp=[0-9,?-]+ pm=(active|suspended|suspending|resuming|unsupported|unknown) live=-?[0-9]+"
@@ -63,7 +64,8 @@ final class Stage implements AutoCloseable {
         + "|guest (fault|breakpoint [(]brk[)]) [(]" + STORE_PROCESS + " pid [0-9]+[)]: signal [0-9]+)";
     private static final String INPUT = TOUCH + "|ikernel: (input: first (touch frame from /dev/input/event[0-9]+ sent to guest( us [0-9]+)?|contact detected on /dev/input/event[0-9]+( via slot query)?)"
         + "|input: touchscreen reconnected on /dev/input/event[0-9]+|input: released silent touchscreen on (wake|guest ready)"
-        + "|input /dev/input/event[0-9]+ is gone|pen: first pointer frame sent to guest)";
+        + "|input /dev/input/event[0-9]+ is gone|pen: first pointer frame sent to guest"
+        + "|side key: (lock shortcut (sent|unavailable)|brightness [0-9]+%))";
     private static final String MOTION = "ikernel: FE motion (drag|scroll) (swap|kms|swap-to-kms)"
         + " n=[0-9]+ total=[0-9]+ sum_us=[0-9]+ us p50=[0-9]+ p95=[0-9]+ p99=[0-9]+ max=[0-9]+( fps_x100=[0-9]+)?";
     private static final String LAUNCH = "ikernel: (FE launch pid [0-9]+ setup_us=-?[0-9]+ cpu_us=-?[0-9]+ hint=(restored|skipped|changed|failed)"
@@ -100,7 +102,7 @@ final class Stage implements AutoCloseable {
     Stage(String apk, boolean rollback, Consumer<String> report) throws IOException {
         this.rollback = rollback;
         list = rollback ? FE7_LIST : Pins.LIST;
-        version = rollback ? "0.1.125-fe7" : "0.1.125-fe16";
+        version = rollback ? "0.1.125-fe7" : "0.1.125-fe17";
         owner = "[ ! -L .fe-owner ] && [ \"$(cat .fe-owner)\" = " + list
             + " ] || { echo 'Existing OneiOS stage left untouched'; exit 2; }\n";
         this.report = report;
@@ -179,8 +181,7 @@ final class Stage implements AutoCloseable {
             int rc = child.waitFor();
             reader.get();
             if (rc != 0 || !tail.toString().endsWith(expected + "\n"))
-                throw new IOException(
-                    "Root operation incomplete (" + rc + "). Check the report and root grant.");
+                throw new IOException(failureMessage(tail.toString(), rc));
             if (failed != null)
                 throw failed;
             return tail.toString();
@@ -189,6 +190,17 @@ final class Stage implements AutoCloseable {
                 child.destroyForcibly();
         }
     }
+    static String failureMessage(String tail, int rc) {
+        for (String line : tail.split("\n")) {
+            if (line.startsWith("PREFLIGHT REFUSED: battery at ") && line.endsWith("% and not charging"))
+                return "Plug in the charger or charge to 30%, then run full preflight again.";
+            if (line.startsWith("PREFLIGHT REFUSED: "))
+                return "Preflight stopped. " + line.substring("PREFLIGHT REFUSED: ".length());
+            if (line.equals("Temporary root required"))
+                return "Grant OneMacOS FE root access and try again.";
+        }
+        return "Setup stopped (" + rc + "). Open Device report for details.";
+    }
     private String run(String script, String expected) throws Exception {
         return run(script, Collections.emptyList(), expected);
     }
@@ -196,7 +208,7 @@ final class Stage implements AutoCloseable {
     // The existing installer replaces runtime/ only. Never remove the guest or scratch directory.
     private String upgrade(String priorList) {
         if (priorList.equals(list)) return "";
-        boolean storefront = priorList.equals(Pins.LIST) || priorList.equals(FE15_LIST);
+        boolean storefront = priorList.equals(Pins.LIST) || priorList.equals(FE15_LIST) || priorList.equals(FE16_LIST);
         String undoJobs = rollback && (storefront || priorList.equals(FE11_LIST) || priorList.equals(FE12_LIST)
                 || priorList.equals(FE13_LIST) || priorList.equals(FE14_LIST))
             ? "[ ! -L runtime/bin ] && [ ! -L runtime/bin/oneios-tool ] && [ ! -L ikernel-macos-root ] || exit 2\n"
@@ -221,10 +233,10 @@ final class Stage implements AutoCloseable {
         String fresh = "if [ ! -e \"$s\" ] && [ ! -L \"$s\" ]; then\n"
                 + " if pidof xnuhost ikernel >/dev/null; then exit 2; fi\n"
                 + " mkdir -m 700 \"$s\"\n" + ENTER + " echo " + list + " > .fe-owner\nfi\n";
-        String migrate = rollback ? upgrade(Pins.LIST) + upgrade(FE8_LIST) + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST) + upgrade(FE12_LIST) + upgrade(FE13_LIST) + upgrade(FE14_LIST) + upgrade(FE15_LIST)
+        String migrate = rollback ? upgrade(Pins.LIST) + upgrade(FE8_LIST) + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST) + upgrade(FE12_LIST) + upgrade(FE13_LIST) + upgrade(FE14_LIST) + upgrade(FE15_LIST) + upgrade(FE16_LIST)
                 : upgrade(FE2_LIST) + upgrade(FE3_LIST) + upgrade(FE4_LIST) + upgrade(FE5_LIST)
                 + upgrade(FE6_PREVIEW_LIST) + upgrade(FE6_LIST) + upgrade(FE7_LIST) + upgrade(FE8_LIST)
-                + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST) + upgrade(FE12_LIST) + upgrade(FE13_LIST) + upgrade(FE14_LIST) + upgrade(FE15_LIST);
+                + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST) + upgrade(FE12_LIST) + upgrade(FE13_LIST) + upgrade(FE14_LIST) + upgrade(FE15_LIST) + upgrade(FE16_LIST);
         String status = run(ROOT + (rollback ? "" : fresh) + ENTER + IDLE + migrate + owner
                 + "if [ -e .fe-installed ]; then echo '@@INSTALLED'; fi\necho '@@STAGE'",
             "@@STAGE");
@@ -294,10 +306,10 @@ final class Stage implements AutoCloseable {
         // The helper must already hold its evdev queue during this Android
         // gesture. Only the aggregate baseline is written to the private stage.
         String sample = checked + checkedInput()
-            + "[ ! -L .fe16-touch ] && [ ! -d .fe16-touch ] || exit 2\n"
-            + "tmp=$(mktemp .fe16-touch.XXXXXX)\ntrap 'rm -f \"$tmp\"' EXIT\n"
+            + "[ ! -L .fe17-touch ] && [ ! -d .fe17-touch ] || exit 2\n"
+            + "tmp=$(mktemp .fe17-touch.XXXXXX)\ntrap 'rm -f \"$tmp\"' EXIT\n"
             + "echo '" + TOUCH_PROMPT + "'\n./runtime/bin/xnuhost --fe-touch-sample > \"$tmp\"\n"
-            + "mv -f \"$tmp\" .fe16-touch\ntrap - EXIT\necho @@TOUCH";
+            + "mv -f \"$tmp\" .fe17-touch\ntrap - EXIT\necho @@TOUCH";
         // The helper holds the touchscreen open until the native reader starts.
         // Its only credential input is stdin. The socket holds no data on disk.
         String serve = checked + "if [ -S .fe-wifi-once ] && [ ! -L .fe-wifi-once ]; then unlink .fe-wifi-once; fi\n"
@@ -362,8 +374,8 @@ final class Stage implements AutoCloseable {
                 + "echo 'Android at report time'\ngetenforce || true\n"
                 + checkedInput()
                 + "./runtime/bin/xnuhost --fe-touch-state | LC_ALL=C grep -oE '" + TOUCH + "' | head -n 1\n"
-                + "if [ -f .fe16-touch ] && [ ! -L .fe16-touch ]; then echo 'Last switch attempt in One UI'; "
-                + "LC_ALL=C grep -oE '" + TOUCH + "' .fe16-touch | head -n 2; fi\n"
+                + "if [ -f .fe17-touch ] && [ ! -L .fe17-touch ]; then echo 'Last switch attempt in One UI'; "
+                + "LC_ALL=C grep -oE '" + TOUCH + "' .fe17-touch | head -n 2; fi\n"
                 + "f=session/xnuhost.log\nif [ -f \"$f\" ] && [ ! -L \"$f\" ]; then\n"
                 + " echo 'Guest display at startup'\n"
                 + " head -c 4194304 \"$f\" | LC_ALL=C tr -d '\\000' | LC_ALL=C grep -oE 'RB_DISABLE_GPU=[01]' | head -n 1\n"

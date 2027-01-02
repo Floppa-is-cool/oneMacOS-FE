@@ -11,7 +11,7 @@ const steps = {
   SETUP: ["Check graphics", "Keep FE 7 installed. This updates the shared runtime and tests graphics while One UI stays active. Use one controller at a time. Restore the FE 7 runtime before returning to that app.", "Set up and check GPU"],
   PREPARE: ["Prepare macOS", "Connect to Wi-Fi and leave at least 60 GB free. The download is about 13.7 GB. You can retry if interrupted.", "Download and prepare macOS"],
   CHECK: ["Check readiness", "Check the guest, graphics, battery, volume keys and recovery tools while One UI stays active.", "Run full preflight"],
-  BOOT: ["Review before switching", "Read the report and save your work. FE 16 is experimental. Touch worked on FE 15. Speed and peripherals need a tablet test on this build. For a first test, boot briefly and hold both volume keys for 3 seconds to return to One UI.", "Switch to macOS…"]
+  BOOT: ["Review before switching", "Read the report and save your work. FE 17 is experimental. Touch worked on FE 15. Speed and peripherals need a tablet test on this build. For a first test, boot briefly and hold both volume keys for 3 seconds to return to One UI.", "Switch to macOS…"]
 };
 let port;
 let state = {};
@@ -140,7 +140,7 @@ for (const id of ["motion", "solid"]) {
 }
 
 window.addEventListener("message", event => {
-  if (port || event.data !== "FE16" || event.ports.length !== 1) return;
+  if (port || event.data !== "FE17" || event.ports.length !== 1) return;
   port = event.ports[0];
   port.onmessage = ({data}) => {
     const update = JSON.parse(data);

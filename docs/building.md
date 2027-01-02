@@ -1,5 +1,7 @@
 # Building and testing OneiOS
 
+See [FE 17 build notes](../fe/FE17.md#build-notes) for the SM-X520 launcher and host changes based on FE 16.
+
 The SM-X520 macOS trial uses a [separate FE16 build](../fe/FE16-build.md) with pinned FE15 dependencies.
 Its controller requires the launcher assets at link time. To try the interface without Android,
 run `node fe/preview.mjs > /tmp/OneMacOS-FE.html` and open that file in a browser.

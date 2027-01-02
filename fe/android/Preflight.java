@@ -120,7 +120,7 @@ public final class Preflight extends Activity {
     }
 
     private String report() {
-        return device + "\nFE16 · Android " + Build.VERSION.RELEASE + " · " + Build.DISPLAY
+        return device + "\nFE17 · Android " + Build.VERSION.RELEASE + " · " + Build.DISPLAY
             + " · security patch " + Build.VERSION.SECURITY_PATCH + "\n" + space + "\n" + status + "\n" + history;
     }
 
@@ -191,7 +191,7 @@ public final class Preflight extends Activity {
             new AlertDialog.Builder(this)
                 .setTitle(boot ? "Stop One UI and switch?" : "Delete this FE installation?")
                 .setMessage(boot ? "FE 5 caused a reported loss of finger touch in One UI until restart. "
-                            + "Side turns the backlight off or on without locking. Use the Mac menu to lock. Hold both volume keys for 3 seconds to return. "
+                            + "Tap Side to request Lock Screen. Verify that macOS locks. For brightness, hold Side and briefly tap a volume key. Hold both volume keys for 3 seconds to return. "
                             + "If frozen, hold Side and Volume Down for at least 7 seconds."
                                  : "This permanently deletes the FE runtime, macOS installation, guest data, "
                             + "downloads and logs. Only continue after returning to One UI.")
@@ -391,7 +391,7 @@ public final class Preflight extends Activity {
                     after = Step.SETUP;
                 if (action == Step.BOOT)
                     after = Step.CHECK;
-                message = ex.toString();
+                message = ex.getMessage() == null ? ex.toString() : ex.getMessage();
             } finally {
                 java.util.Arrays.fill(request, (byte)0);
             }
