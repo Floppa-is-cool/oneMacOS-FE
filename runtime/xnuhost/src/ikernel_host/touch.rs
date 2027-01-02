@@ -1205,6 +1205,7 @@ impl Reader {
     pub(super) fn start(
         panel: Arc<Panel>,
         on_power_key: Box<dyn Fn(bool) + Send + Sync>,
+        bright: Option<Arc<brightness::Bright>>,
         boost: Option<Arc<KgslBoost>>,
         policy: WakePolicy,
         input: InputDevices,
@@ -1225,7 +1226,7 @@ impl Reader {
         let stop_raw = stop.as_raw_fd();
         let thread = std::thread::Builder::new()
             .name("xh-ik-input".into())
-            .spawn(move || read_main(input, stop_raw, panel, on_power_key, boost, policy))
+            .spawn(move || read_main(input, stop_raw, panel, on_power_key, bright, boost, policy))
             .map_err(|e| loge!("ikernel: input thread: {}", e))
             .ok()?;
         Some(Reader { stop, thread: Some(thread), dt2w_enabled })
@@ -1474,11 +1475,81 @@ impl DisplayKey {
     }
 }
 
+// FE only. Send Control-Command-Q as a single panel write, including
+// releases. Never blank the display as evidence of a successful lock.
+fn mac_lock_keys() -> [u8; 120] {
+    let mut keys = [0; 120];
+    for (record, (usage, down)) in keys.chunks_exact_mut(20).zip([
+        (0xe0, true),
+        (0xe3, true),
+        (0x14, true),
+        (0x14, false),
+        (0xe3, false),
+        (0xe0, false),
+    ]) {
+        record.copy_from_slice(&wire::key(u32::from(wire::PAGE_KEYBOARD), usage, down));
+    }
+    keys
+}
+
+#[derive(Default)]
+struct BrightnessKeys {
+    side: Option<(RawFd, i64)>,
+    volume: [Option<RawFd>; 2],
+}
+
+impl BrightnessKeys {
+    // The volume and Side keys can come from different evdev nodes.
+    // Swallow the matching volume release even if Side was released first.
+    // Never consume an unmodified volume key or take an exclusive grab.
+    fn consume(&mut self, fd: RawFd, code: u16, value: i32, now: i64, mut step: impl FnMut(bool)) -> bool {
+        if code == KEY_POWER {
+            if value == 1 {
+                self.side = Some((fd, now));
+            }
+            if value == 0 && self.side.is_some_and(|(who, _)| who == fd) {
+                self.side = None;
+            }
+            return false;
+        }
+        let up = match code {
+            KEY_VOLUMEUP => true,
+            KEY_VOLUMEDOWN => false,
+            _ => return false,
+        };
+        let held = &mut self.volume[usize::from(up)];
+        if value == 1 {
+            *held = None;
+            if self.side.is_some_and(|(_, start)| (0..3_000_000_000).contains(&now.saturating_sub(start))) {
+                *held = Some(fd);
+                step(up);
+            }
+        }
+        if *held != Some(fd) {
+            return false;
+        }
+        if value == 0 {
+            *held = None;
+        }
+        true
+    }
+}
+
+fn brightness_step(level: u32, up: bool) -> u32 {
+    let step = brightness::FULL / 16;
+    if up {
+        level.saturating_add(step).min(brightness::FULL)
+    } else {
+        level.saturating_sub(step).max(brightness::FULL / 8).min(level)
+    }
+}
+
 fn read_main(
     mut input: InputDevices,
     stop: RawFd,
     panel: Arc<Panel>,
     on_power_key: Box<dyn Fn(bool) + Send + Sync>,
+    bright: Option<Arc<brightness::Bright>>,
     boost: Option<Arc<KgslBoost>>,
     policy: WakePolicy,
 ) {
@@ -1490,6 +1561,7 @@ fn read_main(
     let mut first_touch = true;
     let direct_mouse = matches!(active_wire_mode(), TouchWireMode::TouchMouse { .. });
     let mut key = DisplayKey::default();
+    let mut shortcuts = BrightnessKeys::default();
     let mut evidence = input.fe.then(fe::Evidence::default);
     // Keep the original open through Android teardown and the first flip.
     // The FE14 tablet trace showed that a forced reopen did not recover it.
@@ -1562,9 +1634,28 @@ fn read_main(
                             }
                             continue;
                         }
-                        if key.press(raw, e.code, e.value, xh_core::time::monotonic_ns() as i64) {
-                            backlight_wake = brightness::display_power() != DisplayPower::On;
-                            on_power_key(true);
+                        let now = xh_core::time::monotonic_ns() as i64;
+                        let tap = key.press(raw, e.code, e.value, now);
+                        if input.fe {
+                            if let Some(b) = bright.as_ref() {
+                                if shortcuts.consume(raw, e.code, e.value, now, |up| {
+                                    let target = brightness_step(b.level(), up);
+                                    b.set(target, false, 0);
+                                    logi!("ikernel: side key: brightness {}%", target * 100 / brightness::FULL);
+                                }) {
+                                    continue;
+                                }
+                            }
+                        }
+                        if tap {
+                            let dark = brightness::display_power() != DisplayPower::On;
+                            backlight_wake = input.fe || dark;
+                            if input.fe && !dark {
+                                let sent = panel.send(&mac_lock_keys());
+                                logi!("ikernel: side key: lock shortcut {}", if sent { "sent" } else { "unavailable" });
+                            } else {
+                                on_power_key(true);
+                            }
                         }
                         if e.code == KEY_POWER {
                             continue;
@@ -2538,6 +2629,33 @@ pub(crate) mod tests {
         std::fs::remove_dir(path).unwrap();
         assert_eq!(ready, 1);
         assert_eq!(fds[0].revents, libc::POLLIN);
+    }
+
+    #[test]
+    fn x520_lock_and_brightness_chords() {
+        let expected = [(224, true), (227, true), (20, true), (20, false), (227, false), (224, false)];
+        assert_eq!(
+            records(&mac_lock_keys()),
+            expected.map(|(usage, down)| wire::ClientMsg::Key { page: 7, usage, down })
+        );
+        let mut keys = BrightnessKeys::default();
+        let mut steps = Vec::new();
+        let mut send = |fd, code, value, now| keys.consume(fd, code, value, now, |up| steps.push(up));
+        assert!(!send(1, KEY_VOLUMEUP, 1, 0));
+        assert!(!send(1, KEY_VOLUMEUP, 0, 1));
+        assert!(!send(2, KEY_POWER, 1, 2));
+        assert!(send(1, KEY_VOLUMEUP, 1, 3));
+        assert!(send(1, KEY_VOLUMEUP, 2, 4));
+        assert!(send(1, KEY_VOLUMEUP, 0, 5));
+        assert!(send(1, KEY_VOLUMEDOWN, 1, 6));
+        assert!(!send(2, KEY_POWER, 0, 7));
+        assert!(send(1, KEY_VOLUMEDOWN, 0, 8));
+        assert!(!send(2, KEY_POWER, 1, 9));
+        assert!(!send(1, KEY_VOLUMEUP, 1, 4_000_000_000));
+        assert_eq!(steps, [true, false]);
+        assert_eq!(brightness_step(65000, true), brightness::FULL);
+        assert_eq!(brightness_step(9000, false), brightness::FULL / 8);
+        assert_eq!(brightness_step(200, false), 200);
     }
 
     #[test]

@@ -484,8 +484,14 @@ impl Bridge {
         if self.paths.passive_digitizers {
             input.adopt_panel(fe_session.as_ref().and_then(|session| session.panel_queue()));
         }
-        *self.input.lock().unwrap_or_else(|e| e.into_inner()) =
-            Reader::start(self.panel.clone(), on_power_key, boost.clone(), self.paths.touch_wake, input);
+        *self.input.lock().unwrap_or_else(|e| e.into_inner()) = Reader::start(
+            self.panel.clone(),
+            on_power_key,
+            bright_arc.clone().filter(|b| b.info().panel),
+            boost.clone(),
+            self.paths.touch_wake,
+            input,
+        );
         if let Some(session) = fe_session {
             session.finish(self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()).as_ref());
         }
