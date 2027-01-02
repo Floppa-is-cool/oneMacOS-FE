@@ -1,5 +1,9 @@
 # OneMacOS-FE handover
 
+## FE16 trial
+
+The [FE15 physical result and FE16 procedure](fe/FE16.md) cover the SM-X520 running Android 17 X520XXUBDZJA. The user confirmed finger touch. Preserve the retained touchscreen queue. FE16 targets smaller GPU and scheduling costs and more selective reclamation. Compare active drag and scroll separately and verify controller initialization, BLE, Classic, sustained internet access, public catalog pages and safe return. FE16 has not booted on this tablet. Earlier entries describe their status at handoff.
+
 ## FE15 trial
 
 The [FE14 result and FE15 procedure](fe/FE15.md) cover Android 17 X520XXUBDZJA. The first open and both reopens were silent after an active Android sample. Compare the retained panel queue with live slots and IRQ activity. The Mac Bluetooth daemon started without a recorded transport open. Confirm H4 discovery and HCI on the tablet. Test public App Store pages independently of Safari. FE15 updates FE14 in place and retains FE7 rollback. It is unbooted.

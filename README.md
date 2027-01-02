@@ -1,8 +1,8 @@
 # OneMacOS-FE
 
-**FE15 Test by Mayo is experimental and unbooted on SM-X520.** [Installation, testing and recovery](fe/FE15.md) · [APK and checksums](https://github.com/Floppa-is-cool/oneMacOS-FE/tree/downloads/fe15) · [Build guide](fe/FE15-build.md)
+**FE16 Test by Mayo is experimental and unbooted on SM-X520.** [Installation, testing and recovery](fe/FE16.md) · [APK and checksums](https://github.com/Floppa-is-cool/oneMacOS-FE/tree/downloads/fe16) · [Build guide](fe/FE16-build.md)
 
-FE15 updates the FE14 controller in place. It keeps the existing guest, changes how the touchscreen reaches the Mac desktop, publishes the Bluetooth serial transport and restores an eligible on-demand commerce service. Finger input, BLE, Classic, sustained internet access and App Store pages still require a physical test. [FE14 files](https://github.com/Floppa-is-cool/oneMacOS-FE/tree/downloads/fe14) remain available.
+Finger touch worked on [FE15](https://github.com/Floppa-is-cool/oneMacOS-FE/tree/downloads/fe15). FE16 updates that controller in place. It changes GPU communication, KMS retry timing, app scheduling and memory reclamation while retaining the native guest and Samsung Vulkan path. [Host measurements](fe/FE16-upstream.md) cover CPU work only. Performance, peripherals, storefront pages and return to Android still need a new physical session.
 
 **Experimental macOS 27.2.1 on the Galaxy Tab S10 FE Wi-Fi (SM-X520).** The APK handles setup, graphics checks, Apple downloads and a manually confirmed takeover on the tablet. No computer or ADB is needed. You must already have temporary root and a compatible root manager.
 
