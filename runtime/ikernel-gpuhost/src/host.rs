@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{c_uint, c_void, CString};
 use std::fmt::Write as _;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -17,6 +17,9 @@ use std::time::{Duration, Instant};
 use crate::display_out::DisplayOut;
 use crate::frame_hint::FrameHint;
 use crate::gpulink;
+
+#[path = "../../fe_gpu_slot.rs"]
+mod fe_slot;
 use crate::rgfx::{
     block_grant, block_release, bytes, get, get32, message, object_destroy, rgfx_context_base, rgfx_context_slots_give,
     rgfx_context_slots_take, rgfx_context_units_for, rgfx_id_chunk_grant, rgfx_id_chunks_hand,
@@ -2124,9 +2127,33 @@ impl Host {
 
     // ---- Serving a connection -----------------------------------------------------------------------------------
 
+    fn new_batch_slot() -> Option<(fe_slot::Slot, OwnedFd)> {
+        const _: () = assert!(fe_slot::CAP as u64 == kRgfxSubmitBatchBytes);
+        // SAFETY: fresh anonymous file, never part of RGFX or device memory.
+        // Only the two mappings remain after the descriptor transfer.
+        unsafe {
+            let raw = libc::syscall(
+                libc::SYS_memfd_create,
+                c"fe-batch".as_ptr(),
+                (libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) as c_uint,
+            ) as RawFd;
+            if raw < 0 {
+                return None;
+            }
+            let fd = OwnedFd::from_raw_fd(raw);
+            if libc::ftruncate(raw, fe_slot::SIZE as libc::off_t) != 0
+                || libc::fcntl(raw, libc::F_ADD_SEALS, fe_slot::SEALS) != 0
+            {
+                return None;
+            }
+            Some((fe_slot::Slot::map(&fd)?, fd))
+        }
+    }
+
     /// One connection, to its end. Closes `fd` on return.
     pub fn serve(&self, fd: RawFd) {
         let mut client: Option<Arc<ClientShared>> = None;
+        let mut slot: Option<fe_slot::Slot> = None;
         let mut thread_boosted = false;
         let mut packet = vec![0u8; gpulink::REQUEST_SIZE + gpulink::STRUCT_MAX];
         let mut struct_out = Vec::new();
@@ -2141,17 +2168,17 @@ impl Host {
 
         loop {
             let n = loop {
-                let n = unsafe { libc::recv(fd, packet.as_mut_ptr() as *mut c_void, packet.len(), 0) };
+                let n = unsafe { libc::recv(fd, packet.as_mut_ptr() as *mut c_void, packet.len(), libc::MSG_TRUNC) };
                 if n < 0 && scanout::errno() == libc::EINTR {
                     continue;
                 }
                 break n;
             };
-            if n <= 0 {
+            if n <= 0 || n as usize > packet.len() {
                 break;
             }
-            let n = n as usize;
-            let Some(rq) = gpulink::Request::decode(&packet[..n]) else { break };
+            let mut n = n as usize;
+            let Some(mut rq) = gpulink::Request::decode(&packet[..n]) else { break };
             if rq.magic != gpulink::MAGIC
                 || rq.scalars_in as usize > gpulink::SCALARS
                 || rq.scalars_out as usize > gpulink::SCALARS
@@ -2162,9 +2189,42 @@ impl Host {
             let mut rp = gpulink::Reply::default();
             struct_out.clear();
             let mut pass_fd: RawFd = -1;
+            let transfer;
+            if rq.op == fe_slot::BATCH {
+                let Some(slot) = &mut slot else { break };
+                let Ok(len) = usize::try_from(rq.client) else { break };
+                if client.is_none()
+                    || rq.selector != kRgfxAccelMethodSubmitBatch
+                    || n != gpulink::REQUEST_SIZE
+                    || !fe_slot::eligible(len, rq.scalars_in, rq.scalars_out)
+                    || !slot.snapshot(rq.key, &mut packet[n..n + len])
+                {
+                    break;
+                }
+                // Continue through normal translation, validation and queue publication.
+                rp.key = rq.key;
+                rq.op = gpulink::METHOD;
+                rq.client = 0;
+                rq.key = 0;
+                rq.struct_in_size = len as u32;
+                n += len;
+            }
             let struct_in = &mut packet[gpulink::REQUEST_SIZE..n];
 
             match rq.op {
+                fe_slot::SETUP => {
+                    let setup = gpulink::Request { magic: gpulink::MAGIC, op: fe_slot::SETUP, ..Default::default() };
+                    if client.is_none() || slot.is_some() || rq != setup {
+                        rp.result = K_IO_RETURN_BAD_ARGUMENT;
+                    } else if let Some((map, file)) = Self::new_batch_slot() {
+                        transfer = file;
+                        pass_fd = transfer.as_raw_fd();
+                        slot = Some(map);
+                        rp.reserved = fe_slot::SETUP;
+                    } else {
+                        rp.result = K_IO_RETURN_UNSUPPORTED;
+                    }
+                }
                 gpulink::HELLO => {
                     let r = Record {
                         magic: K_RECORD_MAGIC,
@@ -5598,6 +5658,20 @@ mod tests {
             Self { host, dev, ram, region, region_size, region_fd: unsafe { OwnedFd::from_raw_fd(fd) } }
         }
 
+        fn start_link(&self) -> (OwnedFd, std::thread::JoinHandle<()>) {
+            let mut sv = [0; 2];
+            // SAFETY: socketpair gives each endpoint to one owner on success.
+            assert_eq!(
+                unsafe {
+                    libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr())
+                },
+                0
+            );
+            let client = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+            let host = Arc::clone(&self.host);
+            (client, std::thread::spawn(move || host.serve(sv[1])))
+        }
+
         fn rpc(
             &self,
             sock: RawFd,
@@ -5768,15 +5842,7 @@ mod tests {
             });
         }));
 
-        let mut sv = [0; 2];
-        assert_eq!(
-            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
-            0
-        );
-        let client_fd = unsafe { OwnedFd::from_raw_fd(sv[0]) };
-        let host_srv = Arc::clone(&h.host);
-        let srv_fd = sv[1];
-        let server = std::thread::spawn(move || host_srv.serve(srv_fd));
+        let (client_fd, server) = h.start_link();
 
         // HELLO
         let rq = gpulink::Request { magic: gpulink::MAGIC, op: gpulink::HELLO, ..Default::default() };
@@ -5792,6 +5858,7 @@ mod tests {
         assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
         assert!(rp.client >= 1);
         assert!(region_fd.is_some());
+        let attach = gpulink::Request { op: gpulink::ATTACH, client: rp.client, key: rp.key, ..rq };
 
         // Features
         let rq = gpulink::Request {
@@ -5882,6 +5949,54 @@ mod tests {
         let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &batch);
         assert_eq!((rp.result, rp.out[0]), (K_IO_RETURN_SUCCESS, 2));
 
+        // OPEN and ATTACH each get a private slot. Leave a malformed last
+        // record in one while the other submits a full, valid batch.
+        let (peer, other_server) = h.start_link();
+        let a = client_fd.as_raw_fd();
+        let b = peer.as_raw_fd();
+        let setup = gpulink::Request { magic: gpulink::MAGIC, op: fe_slot::SETUP, ..Default::default() };
+        let rejected = |sock| {
+            let (rp, _, file) = h.rpc(sock, &setup, &[]);
+            assert_eq!(rp.result, K_IO_RETURN_BAD_ARGUMENT);
+            assert!(file.is_none());
+        };
+        rejected(b);
+        assert_eq!(h.rpc(b, &attach, &[]).0.result, K_IO_RETURN_SUCCESS);
+        let map = |sock| {
+            let (rp, _, file) = h.rpc(sock, &setup, &[]);
+            assert_eq!((rp.result, rp.reserved), (K_IO_RETURN_SUCCESS, fe_slot::SETUP));
+            fe_slot::Slot::map(&file.unwrap()).unwrap()
+        };
+        let mut first = map(a);
+        let mut second = map(b);
+        rejected(a);
+        let mut data = destroy.repeat(160);
+        let mut shared = gpulink::Request {
+            op: fe_slot::BATCH,
+            key: first.publish(&data),
+            client: data.len() as u64,
+            struct_in_size: 0,
+            ..rq
+        };
+        let last = data.len() - destroy.len();
+        set(&mut data[last..], RgfxMsgHeader_size, 0);
+        let other_key = second.publish(&data);
+        assert_eq!(shared.key, other_key);
+        let rp = h.rpc(a, &shared, &[]).0;
+        assert_eq!((rp.result, rp.key, rp.out[0]), (K_IO_RETURN_SUCCESS, 1, 160));
+        let rp = h.rpc(b, &shared, &[]).0;
+        assert_eq!((rp.result, rp.key), (K_IO_RETURN_BAD_ARGUMENT, 1));
+
+        // A shorter, publishing batch after a method rejection must ignore
+        // the malformed tail. An absent queue leaves the publication bit clear.
+        data.truncate(48 * destroy.len());
+        shared.scalars_in = 3;
+        shared.scalars_out = 2;
+        shared.client = data.len() as u64;
+        shared.key = second.publish(&data);
+        let rp = h.rpc(b, &shared, &[]).0;
+        assert_eq!((rp.result, rp.key, rp.out[0], rp.out[1]), (K_IO_RETURN_SUCCESS, 2, 48, 0));
+
         // Free block
         let mut rq = gpulink::Request {
             magic: gpulink::MAGIC,
@@ -5897,10 +6012,61 @@ mod tests {
         // Dump runs cleanly without deadlocking.
         h.host.dump();
 
-        // Close client socket -> triggers detach + close_context.
+        // Replaying the previous sequence closes the connection without a reply.
+        expect_disconnect(peer, other_server, &shared.encode());
         drop(client_fd);
         server.join().unwrap();
         let _ = h.region_fd.as_raw_fd();
+    }
+
+    fn expect_disconnect(sock: OwnedFd, server: std::thread::JoinHandle<()>, packet: &[u8]) {
+        let fd = sock.as_raw_fd();
+        // SAFETY: both buffers cover the length of the respective call.
+        unsafe {
+            assert_eq!(libc::send(fd, packet.as_ptr().cast(), packet.len(), libc::MSG_NOSIGNAL), packet.len() as isize);
+            assert_eq!(libc::shutdown(fd, libc::SHUT_WR), 0);
+            server.join().unwrap();
+            assert_eq!(libc::recv(fd, [0u8; 1].as_mut_ptr().cast(), 1, 0), 0);
+        }
+    }
+
+    #[test]
+    fn shared_batch_rejects_bad_envelopes_before_dispatch() {
+        let h = TestHarness::new(0, false);
+        let open = gpulink::Request { magic: gpulink::MAGIC, op: gpulink::OPEN, ..Default::default() };
+        let header = gpulink::Request {
+            op: fe_slot::BATCH,
+            client: fe_slot::CAP as u64,
+            key: 1,
+            selector: kRgfxAccelMethodSubmitBatch,
+            scalars_out: 1,
+            ..open
+        };
+        for rq in [
+            gpulink::Request { client: header.client + 1, ..header },
+            gpulink::Request { selector: kRgfxAccelMethodSubmit, ..header },
+            gpulink::Request { scalars_in: 3, ..header },
+            gpulink::Request { struct_in_size: 1, ..header },
+            header, // correct envelope, writer has not published the requested sequence
+        ] {
+            let (client, server) = h.start_link();
+            let fd = client.as_raw_fd();
+            assert_eq!(h.rpc(fd, &open, &[]).0.result, K_IO_RETURN_SUCCESS);
+            let setup = gpulink::Request { op: fe_slot::SETUP, ..open };
+            let file = h.rpc(fd, &setup, &[]).2.unwrap();
+            if rq != header {
+                let mut slot = fe_slot::Slot::map(&file).unwrap();
+                assert_eq!(slot.publish(&[0; fe_slot::CAP]), 1);
+            }
+            let mut packet = rq.encode().to_vec();
+            packet.resize(packet.len() + rq.struct_in_size as usize, 0);
+            expect_disconnect(client, server, &packet);
+        }
+        // A prefix that fits the receive buffer must not hide a truncated tail.
+        let (client, server) = h.start_link();
+        let mut packet = gpulink::Request { struct_in_size: gpulink::STRUCT_MAX as u32, ..open }.encode().to_vec();
+        packet.resize(packet.len() + gpulink::STRUCT_MAX + 1, 0);
+        expect_disconnect(client, server, &packet);
     }
 
     #[test]

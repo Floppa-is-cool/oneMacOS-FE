@@ -7,6 +7,8 @@ hooks file checked against the pinned plug-in source; **not run in a guest**.
 
 ## Native macOS compositor
 
+[FE19 GPULink](../fe/FE19-rpc.md) stages larger SM-X520 command batches in a per-connection shared mapping. The synchronous reply protects slot reuse. The surface release and presentation protocols are unchanged.
+
 On SM-X520 the [motion timing guide](../fe/FE16-display.md) separates guest SwapEnd, KMS commit, GPU completion and placement timing. Connection shutdown calculates percentiles after releasing the scanout buffers.
 
 See the [FE16 GPULink notes](../fe/FE16-rpc.md) for the corresponding iKernel client changes, host regressions and protocol constraints.

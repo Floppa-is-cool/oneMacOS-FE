@@ -27,6 +27,9 @@ use crate::log::{log_on, Log};
 use crate::sys::errno;
 use crate::{iosurface, shm, vm};
 
+#[path = "../../fe_gpu_slot.rs"]
+mod fe_slot;
+
 /// kernel/gpu_link.h: the link between ikernel and the GPU's host process (--gpu SOCKET): a guest process's calls
 /// on reims-vgpu's accelerator client, carried as they are to the process that holds the device and does the
 /// accelerator kext's part for it (the control ring, the region's blocks, the queues' wakes).
@@ -608,7 +611,7 @@ static g_ram_size: AtomicU64 = AtomicU64::new(0);
 static g_client: Global<u64> = Global::new(0);
 static g_key: Global<u64> = Global::new(0);
 static g_region_fd: Global<c_int> = Global::new(-1);
-static g_idle: Global<Vec<c_int>> = Global::new(Vec::new()); // its connections
+static g_idle: Global<Vec<(c_int, BatchLink)>> = Global::new(Vec::new());
 static g_busy: Global<Vec<c_int>> = Global::new(Vec::new());
 // Dedicated warm connection for kRgfxSelWaitCompletions (0x107): keeps completion delivery off
 // g_idle/g_busy churn and avoids dialing a fresh socket under submit bursts.
@@ -1056,9 +1059,88 @@ fn blocks_take_unmap(blocks: &mut BTreeMap<u64, u64>, offset: u64) -> Option<u64
     Some(size)
 }
 
+// The mapping travels with its socket, including across pool checkout. A
+// concurrent end_client may shut down the fd but cannot unmap an active slot.
+enum BatchLink {
+    New,
+    Inline,
+    Shared(fe_slot::Slot),
+}
+
+static FE_ACCEPTED: AtomicU32 = AtomicU32::new(0);
+static FE_FALLBACK: AtomicBool = AtomicBool::new(false);
+
+fn fe_mac_panel() -> bool {
+    use crate::iokit::{g_panel_height, g_panel_ppi, g_panel_width};
+    crate::identity::mac()
+        && g_panel_width.load(Ordering::Relaxed) == 2304
+        && g_panel_height.load(Ordering::Relaxed) == 1440
+        && g_panel_ppi.load(Ordering::Relaxed) == 249
+}
+
+impl BatchLink {
+    fn setup(&mut self, fd: c_int) -> bool {
+        let rq = gpulink::Request { magic: gpulink::kMagic, op: fe_slot::SETUP, ..Default::default() };
+        let mut rp = gpulink::Reply::default();
+        let mut raw = -1;
+        if !exchange(fd, &rq, core::ptr::null(), &mut rp, &mut Vec::new(), Some(&mut raw)) {
+            return false;
+        }
+        // SAFETY: exchange transfers exactly one received fd, if any.
+        let file = (raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw) });
+        if rp.result == 0 && rp.reserved == fe_slot::SETUP {
+            if let Some(slot) = file.as_ref().and_then(fe_slot::Slot::map) {
+                *self = Self::Shared(slot);
+                return true;
+            }
+        }
+        // A legacy peer or lack of a usable mapping affects only this
+        // connection. No method has been sent yet.
+        *self = Self::Inline;
+        if !FE_FALLBACK.swap(true, Ordering::Relaxed) {
+            logf!("ikernel: FE GPU: inline fallback");
+        }
+        true
+    }
+
+    fn submit(
+        &mut self,
+        fd: c_int,
+        rq: &mut gpulink::Request,
+        data: &[u8],
+        rp: &mut gpulink::Reply,
+        bytes: &mut Vec<u8>,
+    ) -> bool {
+        if matches!(self, Self::New) && !self.setup(fd) {
+            return false;
+        }
+        let Self::Shared(slot) = self else {
+            return exchange(fd, rq, data.as_ptr().cast(), rp, bytes, None);
+        };
+        rq.op = fe_slot::BATCH;
+        rq.client = data.len() as u64;
+        rq.key = slot.publish(data);
+        rq.struct_in_size = 0;
+        // A lost or mismatched reply is ambiguous. Retire this socket,
+        // never replay a possibly published queue through the inline path.
+        if !exchange(fd, rq, core::ptr::null(), rp, bytes, None) || rp.key != rq.key || rp.scalars_out != rq.scalars_out
+        {
+            return false;
+        }
+        if rp.result == 0 {
+            let count = FE_ACCEPTED.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            if count == 1 || count.is_multiple_of(1024) {
+                logf!("ikernel: FE GPU: shared batches=%u last_bytes=%u", count, data.len() as u32);
+            }
+        }
+        true
+    }
+}
+
 /// A connection of this process's client for one call, the client opened at the first.
 /// `prefer_wait` requests the dedicated completion-wait connection when idle.
-fn take_connection(prefer_wait: bool, generation: &mut u32, owner: &mut u64) -> c_int {
+fn take_connection(prefer_wait: bool, generation: &mut u32, owner: &mut u64, link: &mut BatchLink) -> c_int {
+    *link = BatchLink::New;
     let (client, key, gen) = {
         let _hold = g_conn_lock.hold();
         *generation = *g!(g_generation);
@@ -1067,12 +1149,13 @@ fn take_connection(prefer_wait: bool, generation: &mut u32, owner: &mut u64) -> 
             *g!(g_wait_in_use) = true;
             return *g!(g_wait_fd);
         }
-        if let Some(fd) = g!(g_idle).pop() {
+        if let Some((fd, cached)) = g!(g_idle).pop() {
             if prefer_wait && *g!(g_wait_fd) < 0 {
                 *g!(g_wait_fd) = fd;
                 *g!(g_wait_in_use) = true;
                 return fd;
             }
+            *link = cached;
             g!(g_busy).push(fd);
             return fd;
         }
@@ -1149,7 +1232,7 @@ fn take_connection(prefer_wait: bool, generation: &mut u32, owner: &mut u64) -> 
     fd
 }
 
-fn give_connection(fd: c_int, prefer_wait: bool, generation: u32, good: bool) {
+fn give_connection(fd: c_int, prefer_wait: bool, generation: u32, good: bool, link: BatchLink) {
     let _hold = g_conn_lock.hold();
     if fd == *g!(g_wait_fd) {
         *g!(g_wait_in_use) = false;
@@ -1170,7 +1253,7 @@ fn give_connection(fd: c_int, prefer_wait: bool, generation: u32, good: bool) {
             *g!(g_wait_fd) = fd;
             *g!(g_wait_in_use) = false;
         } else {
-            g!(g_idle).push(fd);
+            g!(g_idle).push((fd, link));
         }
     } else {
         close_fd(fd);
@@ -1182,7 +1265,7 @@ fn give_connection(fd: c_int, prefer_wait: bool, generation: u32, good: bool) {
 fn end_client() {
     {
         let _conn = g_conn_lock.hold();
-        for &fd in g!(g_idle).iter() {
+        for &(fd, _) in g!(g_idle).iter() {
             close_fd(fd);
         }
         g!(g_idle).clear();
@@ -1372,7 +1455,8 @@ fn host_method(
     let prefer_wait = op == gpulink::kMethod && selector == kRgfxSelWaitCompletions;
     let mut generation = 0u32;
     let mut owner = 0;
-    let fd = take_connection(prefer_wait, &mut generation, &mut owner);
+    let mut link = BatchLink::New;
+    let fd = take_connection(prefer_wait, &mut generation, &mut owner, &mut link);
     if fd < 0 {
         if registering {
             iosurface::registration_done(in_[4] as u32, 0);
@@ -1387,8 +1471,16 @@ fn host_method(
     rq.struct_out_max = struct_out_max;
     rq.in_[..in_.len()].copy_from_slice(in_);
     let mut rp = gpulink::Reply::default();
-    let answered = exchange(fd, &rq, struct_in.as_ptr().cast(), &mut rp, struct_out, None);
-    give_connection(fd, prefer_wait, generation, answered);
+    let answered = if op == gpulink::kMethod
+        && selector == kRgfxSelSubmitBatch
+        && fe_slot::eligible(struct_in.len(), rq.scalars_in, rq.scalars_out)
+        && fe_mac_panel()
+    {
+        link.submit(fd, &mut rq, struct_in, &mut rp, struct_out)
+    } else {
+        exchange(fd, &rq, struct_in.as_ptr().cast(), &mut rp, struct_out, None)
+    };
+    give_connection(fd, prefer_wait, generation, answered, link);
     if registering {
         iosurface::registration_done(in_[4] as u32, if answered { 0 } else { owner });
     }
@@ -1842,6 +1934,8 @@ pub(crate) fn start_launch(path: &[u8]) {
 
 /// In a fork's child: the parent's client and context are not its own.
 pub fn reset_after_fork() {
+    FE_ACCEPTED.store(0, Ordering::Relaxed);
+    FE_FALLBACK.store(false, Ordering::Relaxed);
     if is_nativemetal() {
         crate::nativemetal::reset_after_fork();
     }
@@ -1857,7 +1951,7 @@ pub fn reset_after_fork() {
     if host_empty() {
         give_back(); // after exec; a fork's is the parent's, by its pid in the table
     } else {
-        for &fd in g!(g_idle).iter() {
+        for &(fd, _) in g!(g_idle).iter() {
             close_fd(fd);
         }
         for &fd in g!(g_busy).iter() {
@@ -3086,6 +3180,110 @@ mod tests {
     }
 
     #[test]
+    fn fe_batch_link_falls_back_once_and_never_replays_an_uncertain_submit() {
+        assert!(!fe_slot::eligible(1023, 0, 1));
+        assert!(fe_slot::eligible(1024, 0, 1));
+        assert!(fe_slot::eligible(4096, 3, 2));
+        assert!(!fe_slot::eligible(4097, 3, 2));
+        assert!(!fe_slot::eligible(1024, 3, 1));
+        for shared in [false, true] {
+            let mut pair = [-1; 2];
+            // SAFETY: fresh pair, ownership transferred once to each endpoint.
+            let (a, b) = unsafe {
+                assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, pair.as_mut_ptr()), 0);
+                (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1]))
+            };
+            let fd = b.as_raw_fd();
+            let mut link = BatchLink::New;
+            let mut reader = None;
+            let mut setup = if shared {
+                gpulink::Reply { reserved: fe_slot::SETUP, ..Default::default() }
+            } else {
+                gpulink::Reply { result: kIOReturnUnsupported, ..Default::default() }
+            };
+            // SAFETY: use a local sealed file and an aligned control buffer for
+            // the one transferred descriptor. All packet fields are integers.
+            unsafe {
+                let mut control = [0u64; 4];
+                let mut hdr: libc::msghdr = core::mem::zeroed();
+                let mut iov = libc::iovec { iov_base: (&raw mut setup).cast(), iov_len: size_of::<gpulink::Reply>() };
+                hdr.msg_iov = &mut iov;
+                hdr.msg_iovlen = 1;
+                let file;
+                if shared {
+                    let raw =
+                        libc::syscall(libc::SYS_memfd_create, c"batch-test".as_ptr(), libc::MFD_ALLOW_SEALING) as i32;
+                    assert!(raw >= 0);
+                    file = OwnedFd::from_raw_fd(raw);
+                    assert_eq!(libc::ftruncate(raw, fe_slot::SIZE as libc::off_t), 0);
+                    assert!(fe_slot::Slot::map(&file).is_none());
+                    assert_eq!(libc::fcntl(raw, libc::F_ADD_SEALS, fe_slot::SEALS), 0);
+                    reader = Some(fe_slot::Slot::map(&file).unwrap());
+                    hdr.msg_control = control.as_mut_ptr().cast();
+                    hdr.msg_controllen = libc::CMSG_SPACE(4) as _;
+                    let cm = libc::CMSG_FIRSTHDR(&hdr);
+                    (*cm).cmsg_level = libc::SOL_SOCKET;
+                    (*cm).cmsg_type = libc::SCM_RIGHTS;
+                    (*cm).cmsg_len = libc::CMSG_LEN(4) as _;
+                    libc::CMSG_DATA(cm).cast::<c_int>().write(raw);
+                }
+                assert_eq!(libc::sendmsg(fd, &hdr, 0), iov.iov_len as isize);
+            }
+            let take = |extra: usize| {
+                let mut buf = vec![0u8; size_of::<gpulink::Request>() + extra];
+                // SAFETY: unaligned read of a complete header with no invalid bit patterns.
+                unsafe {
+                    assert_eq!(
+                        libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_TRUNC | libc::MSG_DONTWAIT),
+                        buf.len() as isize
+                    );
+                    (
+                        buf.as_ptr().cast::<gpulink::Request>().read_unaligned(),
+                        buf.split_off(size_of::<gpulink::Request>()),
+                    )
+                }
+            };
+            assert!(link.setup(a.as_raw_fd()));
+            assert_eq!(take(0).0.op, fe_slot::SETUP);
+            for (seq, len) in [(1, 4096), (2, 1024)] {
+                let data = vec![seq as u8; len];
+                let mut rq = gpulink::Request {
+                    magic: gpulink::kMagic,
+                    op: gpulink::kMethod,
+                    selector: kRgfxSelSubmitBatch,
+                    scalars_out: 1,
+                    struct_in_size: len as u32,
+                    ..Default::default()
+                };
+                let rp = gpulink::Reply { scalars_out: 1, key: 1, ..Default::default() };
+                // The second shared reply repeats the old key. End the
+                // response stream so an accidental replay cannot hang here.
+                unsafe {
+                    let size = size_of::<gpulink::Reply>();
+                    assert_eq!(libc::send(fd, (&raw const rp).cast(), size, 0), size as isize);
+                    if seq == 2 {
+                        assert_eq!(libc::shutdown(fd, libc::SHUT_WR), 0);
+                    }
+                }
+                let ok = link.submit(a.as_raw_fd(), &mut rq, &data, &mut gpulink::Reply::default(), &mut Vec::new());
+                assert_eq!(ok, !shared || seq == 1);
+                let (req, mut payload) = take(if shared { 0 } else { len });
+                if let Some(slot) = reader.as_mut() {
+                    assert_eq!((req.op, req.key, req.client, req.struct_in_size), (fe_slot::BATCH, seq, len as u64, 0));
+                    payload.resize(len, 0);
+                    assert!(slot.snapshot(seq, &mut payload));
+                } else {
+                    assert_eq!(req.op, gpulink::kMethod);
+                }
+                assert_eq!(payload, data);
+            }
+            drop(a);
+            // SAFETY: after close, EOF proves there was no third submission.
+            assert_eq!(unsafe { libc::recv(fd, [0u8; 1].as_mut_ptr().cast(), 1, 0) }, 0);
+        }
+    }
+
+    #[test]
     fn gpu_reply_reuses_iokit_storage_and_checks_each_packet_before_exposing_bytes() {
         let mut pair = [-1; 2];
         // SAFETY: socketpair fills both descriptors on success, transferred once to OwnedFd.
@@ -3290,38 +3488,42 @@ mod tests {
             let gen = *g!(g_generation);
             *g!(g_client) = 1;
             *g!(g_key) = 1;
-            g!(g_idle).push(pool_fd);
-            g!(g_idle).push(wait_fd);
+            g!(g_idle).push((pool_fd, BatchLink::Inline));
+            g!(g_idle).push((wait_fd, BatchLink::New));
             gen
         };
 
         // First WaitCompletions pops top idle fd and promotes it into g_wait_fd.
         let mut got_gen = 0;
-        let taken_wait = take_connection(true, &mut got_gen, &mut 0);
+        let mut wait_link = BatchLink::New;
+        let taken_wait = take_connection(true, &mut got_gen, &mut 0, &mut wait_link);
         assert_eq!(taken_wait, wait_fd);
         assert_eq!(got_gen, gen);
 
         // Concurrent non-wait call gets pool_fd without touching g_wait_fd.
         let mut got_gen2 = 0;
-        let taken_pool = take_connection(false, &mut got_gen2, &mut 0);
+        let mut pool_link = BatchLink::New;
+        let taken_pool = take_connection(false, &mut got_gen2, &mut 0, &mut pool_link);
+        assert!(matches!(pool_link, BatchLink::Inline));
         assert_eq!(taken_pool, pool_fd);
         assert_eq!(got_gen2, gen);
 
         // Returning both keeps wait_fd dedicated (not in g_idle) and pool_fd in g_idle.
-        give_connection(taken_wait, true, got_gen, true);
-        give_connection(taken_pool, false, got_gen2, true);
+        give_connection(taken_wait, true, got_gen, true, wait_link);
+        give_connection(taken_pool, false, got_gen2, true, pool_link);
         {
             let _conn = g_conn_lock.hold();
             assert_eq!(*g!(g_wait_fd), wait_fd);
             assert!(!*g!(g_wait_in_use));
-            assert_eq!(g!(g_idle).as_slice(), &[pool_fd]);
+            assert!(matches!(g!(g_idle).as_slice(), [(fd, BatchLink::Inline)] if *fd == pool_fd));
             assert!(g!(g_busy).is_empty());
         }
 
         // Next WaitCompletions reuses wait_fd directly without touching g_idle.
-        let taken_wait2 = take_connection(true, &mut got_gen, &mut 0);
+        let mut second = BatchLink::New;
+        let taken_wait2 = take_connection(true, &mut got_gen, &mut 0, &mut second);
         assert_eq!(taken_wait2, wait_fd);
-        give_connection(taken_wait2, true, got_gen, true);
+        give_connection(taken_wait2, true, got_gen, true, second);
 
         // end_client closes both wait_fd and pool_fd and bumps generation.
         {
