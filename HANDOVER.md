@@ -1,5 +1,9 @@
 # OneMacOS-FE handover
 
+## FE19 trial
+
+The [FE19 guide](fe/FE19.md) covers the signed SM-X520 update from FE18. Check the per-process shared batch milestone, both sides of the scanout receiver and managed Wi-Fi recovery after an outage. Preserve the FE18 display and input rotation. The build remains unbooted. The same 11 wider guest networking tests failed on this host with both FE18 and FE19.
+
 ## FE16 trial
 
 The [FE15 physical result and FE16 procedure](fe/FE16.md) cover the SM-X520 running Android 17 X520XXUBDZJA. The user confirmed finger touch. Preserve the retained touchscreen queue. FE16 targets smaller GPU and scheduling costs and more selective reclamation. Compare active drag and scroll separately and verify controller initialization, BLE, Classic, sustained internet access, public catalog pages and safe return. FE16 has not booted on this tablet. Earlier entries describe their status at handoff.

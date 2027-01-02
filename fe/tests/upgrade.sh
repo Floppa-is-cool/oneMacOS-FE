@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Run in the source root with trusted FE 13, 16 or 17 and FE 18 APKs and the generated FE 18 Pins.java.
+# Run in the source root with trusted FE 13, 16, 17 or 18 and FE 19 APKs and the generated FE 19 Pins.java.
 set -eu
 prior=$(realpath "$1")
 next=$(realpath "$2")
@@ -38,8 +38,8 @@ cd ../..
 unzip -oq "$next" 'assets/fe/*' 'assets/fe7/runtime.sha256' 'assets/fe7/runtime/lib/x520.conf'
 cd assets/fe
 # Stage.install copies the newly verified config after transferring the runtime.
-# The 180-degree change must be the only difference from the previous profile.
-grep -qx 'panel-rotate=auto' config/xnuhost.conf
+# Only pre-FE18 profiles need the 180-degree change.
+grep -Eqx 'panel-rotate=(auto|90)' config/xnuhost.conf
 sed 's/^panel-rotate=auto$/panel-rotate=90/' config/xnuhost.conf | cmp - runtime/lib/x520.conf
 grep -qx 'panel-rotate=90' runtime/lib/x520.conf
 grep -qx 'panel-rotate=auto' ../fe7/runtime/lib/x520.conf
@@ -48,4 +48,4 @@ touch .fe-installed
 sh ../../restore.sh >/dev/null
 test "$(cat ikernel-macos-root/guest-data)" = keep
 test "$(cat .fe-owner)" = "$(sha256sum ../fe7/runtime.sha256 | cut -d' ' -f1)"
-echo 'Trial migration and FE 18 to FE 7 marker rollback verified. Modified config refused. Guest sentinel preserved.'
+echo 'Trial migration and FE 19 to FE 7 marker rollback verified. Modified config refused. Guest sentinel preserved.'

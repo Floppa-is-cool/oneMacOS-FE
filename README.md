@@ -1,5 +1,7 @@
 # OneMacOS-FE
 
+**FE19 Test by Mayo** is experimental and unbooted on SM-X520. It adds shared Reims command batches, an earlier retry for ready display fences and bounded Wi-Fi recovery. It keeps FE18's native landscape orientation. [Signed APK, checksums and test report](https://github.com/Floppa-is-cool/oneMacOS-FE/tree/downloads/fe19) · [Installation and recovery](fe/FE19.md) · [Build instructions](fe/FE19-build.md)
+
 **FE18 Test by Mayo** rotates the SM-X520 Mac desktop 180° from FE17 while keeping native resolution and the inverse finger and pen mapping. Experimental and unbooted on the tablet. [Signed APK and test report](https://github.com/Floppa-is-cool/oneMacOS-FE/tree/downloads/fe18) · [Update and recovery](fe/FE18.md) · [Build guide](fe/FE18-build.md)
 
 FE18 updates the FE14–16 Android app. It installs alongside the separate FE17 app. Close other FE controllers before using the shared guest.

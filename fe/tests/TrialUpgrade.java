@@ -59,6 +59,10 @@ public final class TrialUpgrade {
         String repeated = "ikernel: FE Wi-Fi: carrier recheck";
         var lines = java.util.List.of("ikernel: wifi control: link down (reason 4)",
             "ikernel: FE Wi-Fi: reconnect attempt 1", "ikernel: bt: stage serial open",
+            "ikernel: FE Wi-Fi: reconnect retry in 3s", "ikernel: FE Wi-Fi: reconnect retry in 6s",
+            "ikernel: FE GPU: inline fallback", "ikernel: FE GPU: shared batches=1 last_bytes=4096",
+            "ikernel: FE motion drag swap-to-rx n=32 total=32 sum_us=35550 us p50=1111 p95=1115 p99=1120 max=1120",
+            "ikernel: FE motion scroll rx-to-kms n=32 total=32 sum_us=35550 us p50=1111 p95=1115 p99=1120 max=1120",
             "ikernel: bt: stage LE advertisement", "ikernel: bt: stage Classic SSP complete",
             "ikernel: bt: stage H4 offered", "ikernel: bt: stage registry ready",
             "ikernel: bt: stage H4 callout", "ikernel: bt: stage serial rate set",
@@ -90,7 +94,7 @@ public final class TrialUpgrade {
             .redirectOutput(ProcessBuilder.Redirect.PIPE).start();
         String output = new String(p.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
         if (p.waitFor() != 0 || !output.contains(early) || !output.contains(late)
-            || output.lines().filter(repeated::equals).count() != 60 || output.contains("SECRET")
+            || output.lines().filter(repeated::equals).count() != 58 || output.contains("SECRET")
             || !output.lines().toList().containsAll(lines)) throw new AssertionError(output);
         System.out.println("Filtered first and late events, omitted unexpected fields");
     }
@@ -107,6 +111,8 @@ public final class TrialUpgrade {
         pin.setAccessible(true);
         var prior17 = Stage.class.getDeclaredField("FE17_LIST");
         prior17.setAccessible(true);
+        var prior18 = Stage.class.getDeclaredField("FE18_LIST");
+        prior18.setAccessible(true);
         var prior13 = Stage.class.getDeclaredField("FE13_LIST");
         prior13.setAccessible(true);
         String previous;
@@ -114,9 +120,10 @@ public final class TrialUpgrade {
              InputStream list = zip.getInputStream(zip.getEntry("assets/fe/runtime.sha256"))) {
             previous = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(list.readAllBytes()));
         }
-        boolean storefront = previous.equals(pin.get(null)) || previous.equals(prior17.get(null));
+        boolean storefront = previous.equals(pin.get(null)) || previous.equals(prior17.get(null))
+            || previous.equals(prior18.get(null));
         if ((!storefront && !previous.equals(prior13.get(null))) || previous.equals(Pins.LIST))
-            throw new AssertionError("Expected FE 13, 16 or 17 and a distinct FE 18 manifest");
+            throw new AssertionError("Expected FE 13, 16, 17 or 18 and a distinct FE 19 manifest");
         for (boolean old : new boolean[]{false, true}) {
             try (Stage s = new Stage(args[1], old, ignored -> {})) {
                 verifyAssets(s);
@@ -132,7 +139,7 @@ public final class TrialUpgrade {
                 if (old) {
                     String restore = (String)upgrade.invoke(s, Pins.LIST);
                     if (!restore.contains("--disable-storefront") || !restore.contains("--disable-bluetooth"))
-                        throw new AssertionError("FE18 rollback must undo both generated jobs");
+                        throw new AssertionError("FE19 rollback must undo both generated jobs");
                     Files.writeString(Path.of("restore.sh"), "set -eu\n" + restore);
                 }
             }

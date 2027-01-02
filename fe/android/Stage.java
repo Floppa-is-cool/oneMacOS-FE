@@ -30,6 +30,7 @@ final class Stage implements AutoCloseable {
     private static final String FE15_LIST = "5e674f70b1dcd1d440b6141a5ad3f4e0af226cb8cbcbd5cdba9d5ad201e8f250";
     private static final String FE16_LIST = "a37ccb433b260940fd62637e96f35da13a85a29cd0a6954c665d792de5704d3d";
     private static final String FE17_LIST = "91030279134d1388bab3697d011f822f6a23b858a2b9a12a119e0ac5335b9551";
+    private static final String FE18_LIST = "278c2a084b2fcbf0aacefabebd627014481edeb8899d9b0d2a6ba407cfae82ba";
     static final String TOUCH_PROMPT = "Slide a bare finger for 4 seconds, then lift. Keep the S Pen away.";
     static final String TOUCH = "FE touch ((before|android|open|ready|resume|summary|after) "
         + "(node=-?[0-9]+ tsp=[0-9,?-]+ pm=(active|suspended|suspending|resuming|unsupported|unknown) live=-?[0-9]+"
@@ -50,7 +51,7 @@ final class Stage implements AutoCloseable {
         + "|guest reset complete|version read|LE scan requested|LE advertisement|LE connected|Classic inquiry requested"
         + "|Classic inquiry result|Classic connected|Classic SSP complete|encrypted|disconnected|command threshold|transport error [0-9]+)))";
     private static final String WIFI = "ikernel: (FE Wi-Fi: ((connect|probe) failed errno [0-9]+|peer rejected|handoff failed|invalid request|no join requested|join queued|guest start (with|without) lease|session retained on guest leave|join unavailable|control unavailable"
-        + "|carrier recheck|reconnect (attempt [0-9]+|unavailable|limit)"
+        + "|carrier recheck|reconnect (attempt [0-9]+|retry in [36]s|unavailable|limit)"
         + "|link ipv4=[01] gateway=[01] default=[01] nameservers=[0-9]+ elapsed_s=[0-9]+)"
         + "|wifi: guest leave req=(22|29) bytes=[0-9]+|wifi control: power [01]|net uplink: refusing malformed table208 command"
         + "|net uplink: (published )?primary=(none|wifi|cellular|wlan[0-9]+|rmnet_data[0-9]+)( nameservers=[0-9]+)?"
@@ -67,7 +68,8 @@ final class Stage implements AutoCloseable {
         + "|input: touchscreen reconnected on /dev/input/event[0-9]+|input: released silent touchscreen on (wake|guest ready)"
         + "|input /dev/input/event[0-9]+ is gone|pen: first pointer frame sent to guest"
         + "|side key: (lock shortcut (sent|unavailable)|brightness [0-9]+%))";
-    private static final String MOTION = "ikernel: FE motion (drag|scroll) (swap|kms|swap-to-kms)"
+    private static final String GPU_BATCH = "ikernel: FE GPU: (inline fallback|shared batches=[0-9]+ last_bytes=[0-9]+)";
+    private static final String MOTION = "ikernel: FE motion (drag|scroll) (swap|kms|swap-to-kms|swap-to-rx|rx-to-kms)"
         + " n=[0-9]+ total=[0-9]+ sum_us=[0-9]+ us p50=[0-9]+ p95=[0-9]+ p99=[0-9]+ max=[0-9]+( fps_x100=[0-9]+)?";
     private static final String LAUNCH = "ikernel: (FE launch pid [0-9]+ setup_us=-?[0-9]+ cpu_us=-?[0-9]+ hint=(restored|skipped|changed|failed)"
         + "|jetsam: batch recovered after [0-9]+, available [0-9]+ kB"
@@ -103,7 +105,7 @@ final class Stage implements AutoCloseable {
     Stage(String apk, boolean rollback, Consumer<String> report) throws IOException {
         this.rollback = rollback;
         list = rollback ? FE7_LIST : Pins.LIST;
-        version = rollback ? "0.1.125-fe7" : "0.1.125-fe18";
+        version = rollback ? "0.1.125-fe7" : "0.1.125-fe19";
         owner = "[ ! -L .fe-owner ] && [ \"$(cat .fe-owner)\" = " + list
             + " ] || { echo 'Existing OneiOS stage left untouched'; exit 2; }\n";
         this.report = report;
@@ -210,7 +212,7 @@ final class Stage implements AutoCloseable {
     private String upgrade(String priorList) {
         if (priorList.equals(list)) return "";
         boolean storefront = priorList.equals(Pins.LIST) || priorList.equals(FE15_LIST)
-                || priorList.equals(FE16_LIST) || priorList.equals(FE17_LIST);
+                || priorList.equals(FE16_LIST) || priorList.equals(FE17_LIST) || priorList.equals(FE18_LIST);
         String undoJobs = rollback && (storefront || priorList.equals(FE11_LIST) || priorList.equals(FE12_LIST)
                 || priorList.equals(FE13_LIST) || priorList.equals(FE14_LIST))
             ? "[ ! -L runtime/bin ] && [ ! -L runtime/bin/oneios-tool ] && [ ! -L ikernel-macos-root ] || exit 2\n"
@@ -240,7 +242,7 @@ final class Stage implements AutoCloseable {
                 + upgrade(FE6_PREVIEW_LIST) + upgrade(FE6_LIST) + upgrade(FE7_LIST))
                 + upgrade(FE8_LIST) + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST)
                 + upgrade(FE12_LIST) + upgrade(FE13_LIST) + upgrade(FE14_LIST) + upgrade(FE15_LIST)
-                + upgrade(FE16_LIST) + upgrade(FE17_LIST);
+                + upgrade(FE16_LIST) + upgrade(FE17_LIST) + upgrade(FE18_LIST);
         String status = run(ROOT + (rollback ? "" : fresh) + ENTER + IDLE + migrate + owner
                 + "if [ -e .fe-installed ]; then echo '@@INSTALLED'; fi\necho '@@STAGE'",
             "@@STAGE");
@@ -310,10 +312,10 @@ final class Stage implements AutoCloseable {
         // The helper must already hold its evdev queue during this Android
         // gesture. Only the aggregate baseline is written to the private stage.
         String sample = checked + checkedInput()
-            + "[ ! -L .fe18-touch ] && [ ! -d .fe18-touch ] || exit 2\n"
-            + "tmp=$(mktemp .fe18-touch.XXXXXX)\ntrap 'rm -f \"$tmp\"' EXIT\n"
+            + "[ ! -L .fe19-touch ] && [ ! -d .fe19-touch ] || exit 2\n"
+            + "tmp=$(mktemp .fe19-touch.XXXXXX)\ntrap 'rm -f \"$tmp\"' EXIT\n"
             + "echo '" + TOUCH_PROMPT + "'\n./runtime/bin/xnuhost --fe-touch-sample > \"$tmp\"\n"
-            + "mv -f \"$tmp\" .fe18-touch\ntrap - EXIT\necho @@TOUCH";
+            + "mv -f \"$tmp\" .fe19-touch\ntrap - EXIT\necho @@TOUCH";
         // The helper holds the touchscreen open until the native reader starts.
         // Its only credential input is stdin. The socket holds no data on disk.
         String serve = checked + "if [ -S .fe-wifi-once ] && [ ! -L .fe-wifi-once ]; then unlink .fe-wifi-once; fi\n"
@@ -355,6 +357,7 @@ final class Stage implements AutoCloseable {
             + " events 'Finger touch and pen' '" + INPUT + "'\n"
             + " events 'App Store and system services' '" + STORE + "'\n"
             + " events 'Finger motion timing' '" + MOTION + "'\n"
+            + " events 'GPU command batches' '" + GPU_BATCH + "'\n"
             + " events 'Launch, memory recovery and shutdown' '" + LAUNCH + "'\n"
             + " events 'CPU, RAM and temperatures' '" + LOAD + "'\n"
             + " events 'Thermal protection' 'thermal: (BATTERY SAFEGUARD|off [(]no readable thermal sensors[)]"
@@ -378,8 +381,8 @@ final class Stage implements AutoCloseable {
                 + "echo 'Android at report time'\ngetenforce || true\n"
                 + checkedInput()
                 + "./runtime/bin/xnuhost --fe-touch-state | LC_ALL=C grep -oE '" + TOUCH + "' | head -n 1\n"
-                + "if [ -f .fe18-touch ] && [ ! -L .fe18-touch ]; then echo 'Last switch attempt in One UI'; "
-                + "LC_ALL=C grep -oE '" + TOUCH + "' .fe18-touch | head -n 2; fi\n"
+                + "if [ -f .fe19-touch ] && [ ! -L .fe19-touch ]; then echo 'Last switch attempt in One UI'; "
+                + "LC_ALL=C grep -oE '" + TOUCH + "' .fe19-touch | head -n 2; fi\n"
                 + "f=session/xnuhost.log\nif [ -f \"$f\" ] && [ ! -L \"$f\" ]; then\n"
                 + " echo 'Guest display at startup'\n"
                 + " head -c 4194304 \"$f\" | LC_ALL=C tr -d '\\000' | LC_ALL=C grep -oE 'RB_DISABLE_GPU=[01]' | head -n 1\n"

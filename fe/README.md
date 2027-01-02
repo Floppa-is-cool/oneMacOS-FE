@@ -1,5 +1,7 @@
 # OneMacOS-FE
 
+**[FE19 Test](FE19.md)** updates FE18 in place. It changes GPU command transport, display pacing and managed Wi-Fi recovery. Experimental and unbooted. See the [build guide](FE19-build.md).
+
 **[FE18 Test](FE18.md)** turns the Mac desktop 180° from FE17, including the matching finger and S Pen mapping. It updates FE14–16 and can coexist with FE17. Use one controller at a time. Tablet validation is pending.
 
 **[FE 17 Test](FE17.md)** updates the FE 13 Android package with the FE 16 touchscreen and radio work, Side key lock shortcut, brightness controls and clearer preflight errors. Tablet testing is pending.
