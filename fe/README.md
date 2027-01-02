@@ -1,5 +1,7 @@
 # OneMacOS-FE
 
+**[FE18 Test](FE18.md)** turns the Mac desktop 180° from FE17, including the matching finger and S Pen mapping. It updates FE14–16 and can coexist with FE17. Use one controller at a time. Tablet validation is pending.
+
 **[FE 17 Test](FE17.md)** updates the FE 13 Android package with the FE 16 touchscreen and radio work, Side key lock shortcut, brightness controls and clearer preflight errors. Tablet testing is pending.
 
 **FE16 by Mayo is experimental and unbooted.** Read the [installation and recovery guide](FE16.md) and [build instructions](FE16-build.md). FE15 finger touch was confirmed by the tester. FE16 keeps that handoff and adds [active interaction timing](FE16-display.md). Earlier results below are build-specific.

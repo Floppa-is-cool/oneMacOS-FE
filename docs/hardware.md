@@ -1,6 +1,8 @@
 | `galaxy-s25-plus` | `SM-S936*`, `pa2q`, `SM8750` [F], platform `sun` [I] (Clysmic590/OneIOS-s25plus, 2026-11-29; record `profiles/host-galaxy-s25-plus-sm8750.toml`) | `panel-fallback=1440x3120@120`, `boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1`, `ONEIOS_THERMAL_SOC_TRIPS=1`, `ONEIOS_THERMAL_SOC_SAMPLES=3` | [F] a QHD+ 1440x3120 panel up to 120 Hz (the fork's row had the base S25's 1080x2340: not taken); the built-in side keys as the base S25 [I]; the SoC rule as the S25 Ultra's [I]. Not taken: the fork's RAM share, reaper and `vm_compressor` swap (iOS's RAM is never swapped), its skin/battery thresholds. Before this row an S25+ got the S25 Ultra's by its SoC. Not booted on this tree ([s25.md](s25.md) "Galaxy S25+") |
 # Hardware: what the Galaxy S24 Ultra has and how iOS reaches it
 
+On the SM-X520 with 1440 × 2304 scanout, [FE18](../fe/FE18.md) requests a 90° clockwise presentation of the native 2304 × 1440 macOS desktop. Its portrait touchscreen and pen use the inverse 270° transform. The signed FE7 recovery profile retains its original automatic setting.
+
 For SM-X520 see [FE 17 Side key, brightness, touch handoff and recovery](../fe/FE17.md). The lock shortcut requires guest confirmation.
 
 For SM-X520 with the macOS guest see the separate [FE16 Bluetooth transport and physical test plan](../fe/FE16-bt.md).

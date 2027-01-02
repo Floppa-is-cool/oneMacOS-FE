@@ -2530,10 +2530,16 @@ pub(crate) mod tests {
 
     #[test]
     fn x520_two_fingers_release_drag_scroll_in_panel_space_and_wait_for_both_lifts() {
+        for (rotation, desktop_y, delta) in [(90, 0.25, 21.6), (270, 0.75, -21.6)] {
+            check_desktop_scroll(rotation, desktop_y, delta);
+        }
+    }
+
+    fn check_desktop_scroll(rotation: u32, desktop_y: f32, delta: f32) {
         let axis = Axis { min: 0, max: 1000 };
         let report = ev(EV_SYN, SYN_REPORT, 0);
         let mut none = || None;
-        let mut t = Touch::with_mode(axis, axis, None, TouchWireMode::TouchMouse { rotate_deg: 90 });
+        let mut t = Touch::with_mode(axis, axis, None, TouchWireMode::TouchMouse { rotate_deg: rotation });
         t.scroll = Some(fe::Scroll::default());
         let contact = |t: &mut Touch, slot, id, x, y| {
             for (code, value) in
@@ -2545,19 +2551,19 @@ pub(crate) mod tests {
         contact(&mut t, 3, 5, 250, 500);
         assert_eq!(
             records(t.event(&report, &mut none))[1],
-            wire::ClientMsg::Pointer { buttons: 1, absolute: true, x: 0.5, y: 0.25 }
+            wire::ClientMsg::Pointer { buttons: 1, absolute: true, x: 0.5, y: desktop_y }
         );
         contact(&mut t, 1, 6, 750, 500);
         assert_eq!(
             records(t.event(&report, &mut none))[1],
-            wire::ClientMsg::Pointer { buttons: 0, absolute: true, x: 0.5, y: 0.25 }
+            wire::ClientMsg::Pointer { buttons: 0, absolute: true, x: 0.5, y: desktop_y }
         );
         assert!(t.event(&report, &mut none).is_empty());
         for (code, value) in [(ABS_MT_POSITION_X, 875), (ABS_MT_SLOT, 3), (ABS_MT_POSITION_X, 375)] {
             t.event(&ev(EV_ABS, code, value), &mut none);
         }
         let wheel = t.event(&report, &mut none);
-        assert!(matches!(records(wheel)[1], wire::ClientMsg::Wheel(v) if (v - 21.6).abs() < 0.001));
+        assert!(matches!(records(wheel)[1], wire::ClientMsg::Wheel(v) if (v - delta).abs() < 0.001));
         let mut counts = fe::Evidence::default();
         counts.delivery(wheel, true);
         counts.delivery(wheel, false);

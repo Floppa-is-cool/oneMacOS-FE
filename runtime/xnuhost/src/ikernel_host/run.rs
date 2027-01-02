@@ -1754,6 +1754,35 @@ mod tests {
     }
 
     #[test]
+    fn x520_paired_landscape_turn_and_digitizer_corners() {
+        use crate::ikernel_host::touch::rotate_unit_xy;
+        let mut config = crate::config::Config::new();
+        config.file(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fe/xnuhost.conf")).unwrap();
+        let s = &config.ikernel;
+        assert_eq!(s.input, InputModeSetting::TouchMouse);
+        assert_eq!(s.os, options::GuestOsSetting::MacOs);
+        let plan = guest_display_plan(1440, 2304, 90, config.panel_rotate, GuestOs::MacOs, s.panel, Some(s.ppi));
+        assert_eq!(plan.panel, Panel { width: 2304, height: 1440, hz: 90 });
+        assert_eq!((plan.ppi, plan.scanout_turn), (249, 90));
+        let argv =
+            gpu_host_argv("ikernel-gpuhost", plan.panel, plan.scanout_turn, None, true, Some((1440, 2304)), false);
+        assert!(argv.join(" ").contains("--mode 2304x1440 --scanout-turn 90 --scanout-mode 1440x2304"));
+        let input = x520_pointer_turn(plan.scanout_turn);
+        assert_eq!(input, 270);
+        // Panel coordinates are in the digitizer's portrait space.
+        for ((u, v), desktop) in [
+            ((1., 0.), (0., 0.)),
+            ((1., 1.), (1., 0.)),
+            ((0., 0.), (0., 1.)),
+            ((0., 1.), (1., 1.)),
+            ((0.25, 0.5), (0.5, 0.75)),
+        ] {
+            assert_eq!(rotate_unit_xy(u, v, input), desktop);
+            assert_eq!(rotate_unit_xy(desktop.0, desktop.1, plan.scanout_turn), (u, v));
+        }
+    }
+
+    #[test]
     fn x520_native_macos_scanout() {
         for (w, h, turn) in [(2304, 1440, 0), (1440, 2304, 270)] {
             let p = guest_display_plan(
