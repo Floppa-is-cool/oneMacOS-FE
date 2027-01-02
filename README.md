@@ -1,5 +1,11 @@
 # OneMacOS-FE
 
+**FE18 Test by Mayo** rotates the SM-X520 Mac desktop 180° from FE17 while keeping native resolution and the inverse finger and pen mapping. Experimental and unbooted on the tablet. [Signed APK and test report](https://github.com/Floppa-is-cool/oneMacOS-FE/tree/downloads/fe18) · [Update and recovery](fe/FE18.md) · [Build guide](fe/FE18-build.md)
+
+FE18 updates the FE14–16 Android app. It installs alongside the separate FE17 app. Close other FE controllers before using the shared guest.
+
+## Earlier builds
+
 **FE16 Test by Mayo is experimental and unbooted on SM-X520.** [Installation, testing and recovery](fe/FE16.md) · [APK and checksums](https://github.com/Floppa-is-cool/oneMacOS-FE/tree/downloads/fe16) · [Build guide](fe/FE16-build.md)
 
 Finger touch worked on [FE15](https://github.com/Floppa-is-cool/oneMacOS-FE/tree/downloads/fe15). FE16 updates that controller in place. It changes GPU communication, KMS retry timing, app scheduling and memory reclamation while retaining the native guest and Samsung Vulkan path. [Host measurements](fe/FE16-upstream.md) cover CPU work only. Performance, peripherals, storefront pages and return to Android still need a new physical session.

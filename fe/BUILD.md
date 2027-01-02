@@ -1,4 +1,6 @@
 # Building the FE 7 app with the paired 0.1.125-fe7 runtime
+> For FE18 use the [FE18 build guide](FE18-build.md) with its pinned FE17 runtime.
+>
 > For FE16 use the [FE16 build guide](FE16-build.md) with its pinned FE15 assets.
 >
 > For FE15 use the [FE15 build guide](FE15-build.md) with its pinned FE14 assets.

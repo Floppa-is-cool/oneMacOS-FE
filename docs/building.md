@@ -1,5 +1,7 @@
 # Building and testing OneiOS
 
+See the [FE18 build guide](../fe/FE18-build.md) for the SM-X520 desktop rotation update and verified FE17 runtime inputs.
+
 See [FE 17 build notes](../fe/FE17.md#build-notes) for the SM-X520 launcher and host changes based on FE 16.
 
 The SM-X520 macOS trial uses a [separate FE16 build](../fe/FE16-build.md) with pinned FE15 dependencies.

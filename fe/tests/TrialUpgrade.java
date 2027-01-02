@@ -105,6 +105,8 @@ public final class TrialUpgrade {
         upgrade.setAccessible(true);
         var pin = Stage.class.getDeclaredField("FE16_LIST");
         pin.setAccessible(true);
+        var prior17 = Stage.class.getDeclaredField("FE17_LIST");
+        prior17.setAccessible(true);
         var prior13 = Stage.class.getDeclaredField("FE13_LIST");
         prior13.setAccessible(true);
         String previous;
@@ -112,9 +114,9 @@ public final class TrialUpgrade {
              InputStream list = zip.getInputStream(zip.getEntry("assets/fe/runtime.sha256"))) {
             previous = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(list.readAllBytes()));
         }
-        boolean storefront = previous.equals(pin.get(null));
+        boolean storefront = previous.equals(pin.get(null)) || previous.equals(prior17.get(null));
         if ((!storefront && !previous.equals(prior13.get(null))) || previous.equals(Pins.LIST))
-            throw new AssertionError("Expected FE 13 or 16 and a distinct FE 17 manifest");
+            throw new AssertionError("Expected FE 13, 16 or 17 and a distinct FE 18 manifest");
         for (boolean old : new boolean[]{false, true}) {
             try (Stage s = new Stage(args[1], old, ignored -> {})) {
                 verifyAssets(s);
@@ -130,7 +132,7 @@ public final class TrialUpgrade {
                 if (old) {
                     String restore = (String)upgrade.invoke(s, Pins.LIST);
                     if (!restore.contains("--disable-storefront") || !restore.contains("--disable-bluetooth"))
-                        throw new AssertionError("FE17 rollback must undo both generated jobs");
+                        throw new AssertionError("FE18 rollback must undo both generated jobs");
                     Files.writeString(Path.of("restore.sh"), "set -eu\n" + restore);
                 }
             }

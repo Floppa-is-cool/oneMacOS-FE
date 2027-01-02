@@ -29,6 +29,7 @@ final class Stage implements AutoCloseable {
     private static final String FE14_LIST = "65e03e2d760dd3736df93648434cf781ffe4398d19cf74c8a02cd158743b4493";
     private static final String FE15_LIST = "5e674f70b1dcd1d440b6141a5ad3f4e0af226cb8cbcbd5cdba9d5ad201e8f250";
     private static final String FE16_LIST = "a37ccb433b260940fd62637e96f35da13a85a29cd0a6954c665d792de5704d3d";
+    private static final String FE17_LIST = "91030279134d1388bab3697d011f822f6a23b858a2b9a12a119e0ac5335b9551";
     static final String TOUCH_PROMPT = "Slide a bare finger for 4 seconds, then lift. Keep the S Pen away.";
     static final String TOUCH = "FE touch ((before|android|open|ready|resume|summary|after) "
         + "(node=-?[0-9]+ tsp=[0-9,?-]+ pm=(active|suspended|suspending|resuming|unsupported|unknown) live=-?[0-9]+"
@@ -102,7 +103,7 @@ final class Stage implements AutoCloseable {
     Stage(String apk, boolean rollback, Consumer<String> report) throws IOException {
         this.rollback = rollback;
         list = rollback ? FE7_LIST : Pins.LIST;
-        version = rollback ? "0.1.125-fe7" : "0.1.125-fe17";
+        version = rollback ? "0.1.125-fe7" : "0.1.125-fe18";
         owner = "[ ! -L .fe-owner ] && [ \"$(cat .fe-owner)\" = " + list
             + " ] || { echo 'Existing OneiOS stage left untouched'; exit 2; }\n";
         this.report = report;
@@ -208,7 +209,8 @@ final class Stage implements AutoCloseable {
     // The existing installer replaces runtime/ only. Never remove the guest or scratch directory.
     private String upgrade(String priorList) {
         if (priorList.equals(list)) return "";
-        boolean storefront = priorList.equals(Pins.LIST) || priorList.equals(FE15_LIST) || priorList.equals(FE16_LIST);
+        boolean storefront = priorList.equals(Pins.LIST) || priorList.equals(FE15_LIST)
+                || priorList.equals(FE16_LIST) || priorList.equals(FE17_LIST);
         String undoJobs = rollback && (storefront || priorList.equals(FE11_LIST) || priorList.equals(FE12_LIST)
                 || priorList.equals(FE13_LIST) || priorList.equals(FE14_LIST))
             ? "[ ! -L runtime/bin ] && [ ! -L runtime/bin/oneios-tool ] && [ ! -L ikernel-macos-root ] || exit 2\n"
@@ -233,10 +235,12 @@ final class Stage implements AutoCloseable {
         String fresh = "if [ ! -e \"$s\" ] && [ ! -L \"$s\" ]; then\n"
                 + " if pidof xnuhost ikernel >/dev/null; then exit 2; fi\n"
                 + " mkdir -m 700 \"$s\"\n" + ENTER + " echo " + list + " > .fe-owner\nfi\n";
-        String migrate = rollback ? upgrade(Pins.LIST) + upgrade(FE8_LIST) + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST) + upgrade(FE12_LIST) + upgrade(FE13_LIST) + upgrade(FE14_LIST) + upgrade(FE15_LIST) + upgrade(FE16_LIST)
+        String migrate = (rollback ? upgrade(Pins.LIST)
                 : upgrade(FE2_LIST) + upgrade(FE3_LIST) + upgrade(FE4_LIST) + upgrade(FE5_LIST)
-                + upgrade(FE6_PREVIEW_LIST) + upgrade(FE6_LIST) + upgrade(FE7_LIST) + upgrade(FE8_LIST)
-                + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST) + upgrade(FE12_LIST) + upgrade(FE13_LIST) + upgrade(FE14_LIST) + upgrade(FE15_LIST) + upgrade(FE16_LIST);
+                + upgrade(FE6_PREVIEW_LIST) + upgrade(FE6_LIST) + upgrade(FE7_LIST))
+                + upgrade(FE8_LIST) + upgrade(FE9_LIST) + upgrade(FE10_LIST) + upgrade(FE11_LIST)
+                + upgrade(FE12_LIST) + upgrade(FE13_LIST) + upgrade(FE14_LIST) + upgrade(FE15_LIST)
+                + upgrade(FE16_LIST) + upgrade(FE17_LIST);
         String status = run(ROOT + (rollback ? "" : fresh) + ENTER + IDLE + migrate + owner
                 + "if [ -e .fe-installed ]; then echo '@@INSTALLED'; fi\necho '@@STAGE'",
             "@@STAGE");
@@ -306,10 +310,10 @@ final class Stage implements AutoCloseable {
         // The helper must already hold its evdev queue during this Android
         // gesture. Only the aggregate baseline is written to the private stage.
         String sample = checked + checkedInput()
-            + "[ ! -L .fe17-touch ] && [ ! -d .fe17-touch ] || exit 2\n"
-            + "tmp=$(mktemp .fe17-touch.XXXXXX)\ntrap 'rm -f \"$tmp\"' EXIT\n"
+            + "[ ! -L .fe18-touch ] && [ ! -d .fe18-touch ] || exit 2\n"
+            + "tmp=$(mktemp .fe18-touch.XXXXXX)\ntrap 'rm -f \"$tmp\"' EXIT\n"
             + "echo '" + TOUCH_PROMPT + "'\n./runtime/bin/xnuhost --fe-touch-sample > \"$tmp\"\n"
-            + "mv -f \"$tmp\" .fe17-touch\ntrap - EXIT\necho @@TOUCH";
+            + "mv -f \"$tmp\" .fe18-touch\ntrap - EXIT\necho @@TOUCH";
         // The helper holds the touchscreen open until the native reader starts.
         // Its only credential input is stdin. The socket holds no data on disk.
         String serve = checked + "if [ -S .fe-wifi-once ] && [ ! -L .fe-wifi-once ]; then unlink .fe-wifi-once; fi\n"
@@ -374,8 +378,8 @@ final class Stage implements AutoCloseable {
                 + "echo 'Android at report time'\ngetenforce || true\n"
                 + checkedInput()
                 + "./runtime/bin/xnuhost --fe-touch-state | LC_ALL=C grep -oE '" + TOUCH + "' | head -n 1\n"
-                + "if [ -f .fe17-touch ] && [ ! -L .fe17-touch ]; then echo 'Last switch attempt in One UI'; "
-                + "LC_ALL=C grep -oE '" + TOUCH + "' .fe17-touch | head -n 2; fi\n"
+                + "if [ -f .fe18-touch ] && [ ! -L .fe18-touch ]; then echo 'Last switch attempt in One UI'; "
+                + "LC_ALL=C grep -oE '" + TOUCH + "' .fe18-touch | head -n 2; fi\n"
                 + "f=session/xnuhost.log\nif [ -f \"$f\" ] && [ ! -L \"$f\" ]; then\n"
                 + " echo 'Guest display at startup'\n"
                 + " head -c 4194304 \"$f\" | LC_ALL=C tr -d '\\000' | LC_ALL=C grep -oE 'RB_DISABLE_GPU=[01]' | head -n 1\n"
