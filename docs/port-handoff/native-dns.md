@@ -25,7 +25,7 @@ from another session.
   Only if its socket cannot be opened or connected does iKernel consult `<root>/../resolv.conf`
   and then `/etc/resolv.conf`, taking the first usable list.
 - Direct DNS tries up to four distinct unicast servers from one file in order, with a 1.2 second
-  receive deadline per server. For the [FE16 Mac DNS helper](../../fe/FE16-network.md) with a
+  receive deadline per server. For the [Mac DNS helper](../../runtime/ikernel/src/bsd_net/dns_tcp.rs) with a
   selected resolver file, a matching truncated UDP reply permits one TCP retry against the
   same server within that deadline. Other clients still advance on truncation. Timeouts,
   malformed replies and transient errors can advance to the next listed server. Complete
@@ -45,6 +45,11 @@ On a Wi-Fi-only takeover, check for `primary=none` with `dns=[]` before associat
 a lookup works after the lease. With the updated SAPD kit, check `/private/var/tmp/oneios-sapd.log`
 for `sapd: signer ready`. The lease and signer messages alone cannot verify which servers were
 queried. Use a controlled network to confirm that timeouts reach only the selected servers.
+
+For [FE19 on SM-X520](../../fe/FE19-wifi.md), compare the resolver count at lease acquisition
+and each three-minute follow-up. After a confirmed link loss, verify that DNS clears and a new
+lease publishes resolvers again. Test an uncached name after recovery.
+
 ## NECP notifications
 
 The DNS lease publisher uses a 64 KiB buffer for NECP result notifications.

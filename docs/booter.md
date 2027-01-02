@@ -1,5 +1,7 @@
 # The booter: xnuhost and the loader
 
+The [FE19 Wi-Fi worker](../fe/FE19-wifi.md) bounds recovery after a managed connection drops and rechecks its address, route and resolver state every three minutes.
+
 The [FE16 tablet reader](../fe/FE16-display.md) drains contacts started on the splash before forwarding a new desktop press. Its motion samples use the existing evdev and KMS clocks. CPU, memory and temperature samples reuse the control worker's data.
 
 The FE16 scanout receiver keeps a single retry deadline while KMS is busy without a waitable fence. New packets no longer restart the backoff. See [GPU timing](gpu.md#native-macos-compositor).

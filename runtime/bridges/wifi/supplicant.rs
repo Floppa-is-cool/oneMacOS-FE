@@ -1623,6 +1623,32 @@ mod tests {
     }
 
     #[test]
+    fn recovery_after_a_missing_network_restarts_the_scan_count_or_accepts_a_fresh_completion() {
+        let mut shared = joining();
+        let (tx, rx) = std::sync::mpsc::channel();
+        shared.events = Some(Box::new(move |selection, e| tx.send((selection, e)).unwrap()));
+        shared.lock().network_id = Some(7);
+        let current = SupEvent { kind: CB_STATE_CHANGED, id: 7, state: ST_COMPLETED, ..Default::default() };
+        shared.callback(&current);
+        shared.callback(&SupEvent { kind: CB_DISCONNECTED, code: 4, ..Default::default() });
+        let missing = SupEvent { kind: CB_NETWORK_NOT_FOUND, ..Default::default() };
+        for _ in 1..=2 {
+            assert_eq!(shared.begin_recovery(), Recovery::Select);
+            shared.callback(&missing);
+            assert!(shared.lock().joining);
+            shared.callback(&missing);
+            assert!(!shared.lock().joining);
+        }
+        shared.callback(&current);
+        assert_eq!(shared.begin_recovery(), Recovery::AlreadyJoined);
+        let failure = Event::JoinFailed { status: OW_JOIN_NO_NETWORK, code: 0 };
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [(0, Event::Joined), (0, Event::Disconnected { code: 4 }), (1, failure), (2, failure), (3, Event::Joined)]
+        );
+    }
+
+    #[test]
     fn association_snapshot_uses_only_the_current_completed_selection() {
         let mut shared = joining();
         let (tx, rx) = std::sync::mpsc::channel();

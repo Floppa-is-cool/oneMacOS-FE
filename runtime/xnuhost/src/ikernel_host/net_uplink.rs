@@ -4182,8 +4182,12 @@ struct Pending {
 struct FeRecovery {
     active: bool,
     attempts: u8,
+    // A missing AP may reappear during this recovery's original join deadline.
+    retry_at: Option<Instant>,
     low_carrier: bool,
-    check: Option<Instant>,
+    // Address publication and next observation. Keep elapsed time relative
+    // to the current address even when a sample is delayed.
+    check: Option<(Instant, Instant)>,
 }
 
 /// The worker: carries out the radio's commands one at a time, keeps [`LiveWifi`] and posts the events.
@@ -4229,6 +4233,7 @@ impl Worker {
             }
             let due = [
                 self.pending.as_ref().map(|p| p.reselect_at.unwrap_or(p.deadline)),
+                self.fe.retry_at,
                 self.reuse_done_at,
                 self.next_sample,
                 self.radio.lease_deadline(),
@@ -4297,12 +4302,19 @@ impl Worker {
         }
     }
 
+    fn timeout_join(&mut self) {
+        logi!("ikernel: wifi control: join: no result in {} s", JOIN_TIMEOUT.as_secs());
+        self.radio.leave();
+        self.join_failed(ASSOC_TIMEOUT);
+    }
+
     fn timers(&mut self) {
         let now = Instant::now();
         if self.pending.as_ref().is_some_and(|p| p.deadline <= now) {
-            logi!("ikernel: wifi control: join: no result in {} s", JOIN_TIMEOUT.as_secs());
-            self.radio.leave();
-            self.join_failed(ASSOC_TIMEOUT);
+            self.timeout_join();
+        } else if self.fe.retry_at.is_some_and(|t| t <= now) {
+            self.fe.retry_at = None;
+            self.reconnect();
         } else if self.pending.as_ref().and_then(|p| p.reselect_at).is_some_and(|t| t <= now) {
             self.retry_selection();
         }
@@ -4381,7 +4393,10 @@ impl Worker {
             }
             drop(admission);
             if self.fe.active {
-                self.fe.check = new.map(|_| Instant::now());
+                self.fe.check = new.map(|_| {
+                    let now = Instant::now();
+                    (now, now + FE_STABILITY_CHECK)
+                });
                 if new.is_some() {
                     self.radio.fe_check(Duration::ZERO);
                 }
@@ -4596,6 +4611,7 @@ impl Worker {
     }
 
     fn join_failed(&mut self, result: u8) {
+        self.fe.retry_at = None;
         let Some(p) = self.pending.take() else { return };
         self.publish_failure(result, p.modern, p.bssid);
     }
@@ -4641,6 +4657,12 @@ impl Worker {
     fn supplicant_event(&mut self, ev: SupEvent) {
         match ev {
             SupEvent::Joined => {
+                // A failed selection cannot publish a lease. A fresh vendor
+                // completion during backoff is consumed by begin_recovery()
+                // under the next selection ID.
+                if self.fe.retry_at.is_some() {
+                    return;
+                }
                 let Some((ap, freq)) = self.radio.association() else { return };
                 let selection = self.radio.selection();
                 let ctl = self.ctl.clone();
@@ -4648,6 +4670,13 @@ impl Worker {
                 if admission.iter().any(
                     |c| matches!(c, Cmd::Sup(id, SupEvent::Disconnected { .. } | SupEvent::Died) if *id == selection),
                 ) {
+                    return;
+                }
+                // A blocking radio call may return with Joined queued ahead of
+                // the timeout. Check the same recovery deadline before DHCP.
+                if self.fe.attempts > 0 && self.pending.as_ref().is_some_and(|p| p.deadline <= Instant::now()) {
+                    drop(admission);
+                    self.timeout_join();
                     return;
                 }
                 let Some(p) = self.pending.take() else { return };
@@ -4668,6 +4697,9 @@ impl Worker {
                     onebridges::wifi::proto::OW_JOIN_NO_NETWORK | onebridges::wifi::proto::OW_JOIN_TIMEOUT
                 ) && self.retry_selection()
                 {
+                    return;
+                }
+                if status == onebridges::wifi::proto::OW_JOIN_NO_NETWORK && self.retry_missing_ap() {
                     return;
                 }
                 logi!("ikernel: wifi control: join failed: status {} code {}", status, code);
@@ -4777,7 +4809,6 @@ impl Worker {
             self.radio.leave();
             return;
         }
-        self.fe.attempts += 1;
         ctl.fe_keep.store(true, Ordering::Relaxed);
         ctl.with_live(|l| {
             l.link = LINK_AUTH;
@@ -4794,12 +4825,47 @@ impl Worker {
             keyed: old.keyed,
         });
         drop(admission);
+        self.reconnect();
+    }
+
+    // After two network-not-found callbacks the vendor bridge has ended
+    // selection, but still owns the ephemeral network. Give it another
+    // chance without a new key, scan loop or extension of JOIN_TIMEOUT.
+    fn retry_missing_ap(&mut self) -> bool {
+        let Some(p) = &self.pending else { return false };
+        if !self.fe.active || !(1..FE_MAX_RECOVERIES).contains(&self.fe.attempts) {
+            return false;
+        }
+        let Some(_admission) = self.ctl.join_publication() else { return false };
+        if !self.ctl.fe_keep.load(Ordering::Relaxed) {
+            return false;
+        }
+        if self.fe.retry_at.is_some() {
+            return true;
+        }
+        let delay = Duration::from_secs(3 * u64::from(self.fe.attempts));
+        let retry = Instant::now() + delay;
+        if retry >= p.deadline {
+            return false;
+        }
+        self.fe.retry_at = Some(retry);
+        logi!("ikernel: FE Wi-Fi: reconnect retry in {}s", delay.as_secs());
+        true
+    }
+
+    fn reconnect(&mut self) {
         // The vendor call may synchronously enqueue a completion. Never
         // hold the command lock across it. Existing join cancellation,
         // selection matching and lease admission apply to this retry too.
-        if ctl.join_publication().is_none() {
+        let selection = self.radio.selection();
+        let Some(admission) = self.ctl.join_publication() else { return };
+        if !self.ctl.fe_keep.load(Ordering::Relaxed)
+            || admission.iter().any(|c| matches!(c, Cmd::Sup(id, SupEvent::Died) if *id == selection))
+        {
             return;
         }
+        self.fe.attempts += 1;
+        drop(admission);
         logi!("ikernel: FE Wi-Fi: reconnect attempt {}", self.fe.attempts);
         if !self.radio.reconnect() {
             logi!("ikernel: FE Wi-Fi: reconnect unavailable");
@@ -4817,6 +4883,14 @@ impl Worker {
         self.sample_link(carrier, info);
     }
 
+    fn check_link(&mut self, now: Instant) {
+        let Some((start, next)) = &mut self.fe.check else { return };
+        if now >= *next {
+            *next = now + FE_STABILITY_CHECK;
+            self.radio.fe_check(now.duration_since(*start));
+        }
+    }
+
     fn sample_link(&mut self, carrier: bool, info: NlLinkInfo) {
         if !carrier {
             if self.fe.active && self.ctl.fe_keep.load(Ordering::Relaxed) && !self.fe.low_carrier {
@@ -4832,10 +4906,7 @@ impl Worker {
             return;
         }
         self.fe.low_carrier = false;
-        if let Some(start) = self.fe.check.filter(|s| s.elapsed() >= FE_STABILITY_CHECK) {
-            self.fe.check = None;
-            self.radio.fe_check(start.elapsed());
-        }
+        self.check_link(Instant::now());
         let Some(_admission) = self.ctl.join_publication() else { return };
         let (st, changed) = self.ctl.with_live(|l| {
             let changed = info.bssid.is_some_and(|b| b != l.bssid && b != [0; 6] && b[0] & 1 == 0);
@@ -7347,6 +7418,129 @@ unreachable default dev lo table 254 metric 4278198272\n";
         assert_eq!(live.dns, vec![Ipv4Addr::new(192, 168, 7, 1)]);
     }
 
+    fn fe_worker(log: Arc<Mutex<Vec<String>>>) -> Worker {
+        let ctl = Arc::new(Ctl::new(LiveWifi::from_link(true, None, false, None, *b"IN")));
+        let sink = SupSink::new();
+        sink.forward_to(&ctl);
+        Worker {
+            ctl,
+            radio: Box::new(FakeRadio {
+                log,
+                sink,
+                scan: dual_band(Instant::now()).list,
+                selection: 0,
+                address_ready: None,
+            }),
+            pending: None,
+            reuse_done_at: None,
+            next_sample: None,
+            signal_sent: None,
+            fe: FeRecovery::default(),
+        }
+    }
+
+    #[test]
+    fn fe_expired_reconnect_cannot_configure_a_queued_completion_before_timers() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut worker = fe_worker(log.clone());
+        let ctl = worker.ctl.clone();
+        let mut packet = jreq(b"Home", KEY_PASSPHRASE, b"test-only", true).encode();
+        packet[105] |= 2;
+        assert_eq!(ctl.queue_join(&packet, JoinSource::FeSession), 0);
+        let next = || ctl.queue.lock().unwrap().pop_front().unwrap();
+        worker.handle(next());
+        worker.handle(next());
+        assert!(ctl.wait_fe_lease(Duration::ZERO));
+        worker.supplicant_event(SupEvent::Disconnected { code: 4 });
+        // NET_SELECT returned after the deadline with Joined already queued.
+        worker.pending.as_mut().unwrap().deadline = Instant::now();
+        let cmd = worker.next_command().unwrap().unwrap();
+        worker.handle(cmd);
+        assert!(!ctl.wait_fe_lease(Duration::ZERO));
+        assert_eq!(ctl.live_snapshot().assoc_result, ASSOC_TIMEOUT);
+        assert!(worker.pending.is_none());
+        assert!(!ctl.fe_keep.load(Ordering::Relaxed));
+        worker.timers();
+        let calls = log.lock().unwrap();
+        assert_eq!(calls.iter().filter(|s| s.starts_with("configure")).count(), 1);
+        assert_eq!(calls.iter().filter(|s| *s == "leave").count(), 1);
+    }
+
+    #[test]
+    fn fe_missing_ap_backoff_respects_selection_deadline_consent_and_retry_budget() {
+        use onebridges::wifi::proto::{OW_JOIN_AUTH, OW_JOIN_NO_NETWORK, OW_JOIN_REJECTED};
+        for end in ["returns", "absent", "off", "replacement", "stop", "death", "timeout", "auth", "rejected"] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let mut worker = fe_worker(log.clone());
+            let ctl = worker.ctl.clone();
+            let next = || ctl.queue.lock().unwrap().pop_front().unwrap();
+            let mut packet = jreq(b"Home", KEY_PASSPHRASE, b"test-only", true).encode();
+            packet[105] |= 2;
+            assert_eq!(ctl.queue_join(&packet, JoinSource::FeSession), 0);
+            worker.handle(next());
+            assert!(!worker.retry_missing_ap(), "initial selection");
+            worker.handle(next());
+            assert!(ctl.wait_fe_lease(Duration::ZERO));
+            worker.supplicant_event(SupEvent::Disconnected { code: 4 });
+            let deadline = worker.pending.as_ref().unwrap().deadline;
+            for attempt in 1..=FE_MAX_RECOVERIES {
+                let stale = next(); // FakeRadio posts an immediate completion for every select.
+                let id = worker.radio.selection();
+                assert_eq!(worker.fe.attempts, attempt);
+                assert_eq!(worker.pending.as_ref().unwrap().deadline, deadline);
+                if end == "returns" && attempt == FE_MAX_RECOVERIES {
+                    worker.handle(stale);
+                    break;
+                }
+                let status = match end {
+                    "auth" => OW_JOIN_AUTH,
+                    "rejected" => OW_JOIN_REJECTED,
+                    _ => OW_JOIN_NO_NETWORK,
+                };
+                let failed = || Cmd::Sup(id, SupEvent::JoinFailed { status, code: 0 });
+                let before = Instant::now();
+                worker.handle(failed());
+                worker.handle(stale);
+                assert!(!ctl.wait_fe_lease(Duration::ZERO));
+                if status != OW_JOIN_NO_NETWORK || attempt == FE_MAX_RECOVERIES {
+                    assert!(worker.pending.is_none());
+                    assert!(worker.fe.retry_at.is_none());
+                    assert!(!ctl.fe_keep.load(Ordering::Relaxed));
+                    break;
+                }
+                let retry = worker.fe.retry_at.unwrap();
+                let delay = Duration::from_secs(if attempt == 1 { 3 } else { 6 });
+                assert!((before + delay..=Instant::now() + delay).contains(&retry));
+                worker.handle(failed());
+                assert_eq!(worker.fe.retry_at, Some(retry), "duplicate callback");
+                assert!(ctl.queue.lock().unwrap().is_empty());
+                worker.fe.retry_at = Some(Instant::now());
+                assert!(worker.next_command().unwrap().is_none());
+                // Cancellation may race a timer after the worker leaves its command lock.
+                match end {
+                    "off" => assert_eq!(ctl.request(-1, CTL_OP_SET_POWER, &[0]).unwrap().0, 0),
+                    "replacement" => assert_eq!(ctl.request(-1, CTL_OP_JOIN, &packet).unwrap().0, 0),
+                    "death" => ctl.enqueue(Cmd::Sup(id, SupEvent::Died)),
+                    "stop" => ctl.stop_worker(),
+                    "timeout" => worker.pending.as_mut().unwrap().deadline = Instant::now(),
+                    _ => {}
+                }
+                worker.timers();
+                if !matches!(end, "returns" | "absent") {
+                    break;
+                }
+                worker.handle(Cmd::Sup(id, SupEvent::Joined));
+                assert!(!ctl.wait_fe_lease(Duration::ZERO));
+            }
+            assert_eq!(ctl.wait_fe_lease(Duration::ZERO), end == "returns");
+            let calls = log.lock().unwrap();
+            let count = |prefix| calls.iter().filter(|s| s.starts_with(prefix)).count();
+            assert_eq!(count("join "), 1);
+            assert_eq!(count("reconnect"), if matches!(end, "returns" | "absent") { 3 } else { 1 });
+            assert_eq!(count("configure"), if end == "returns" { 2 } else { 1 });
+        }
+    }
+
     #[test]
     fn fe_managed_join_keeps_dhcp_on_policy_leave_and_bounds_loss_recovery() {
         for end in [
@@ -7362,25 +7556,9 @@ unreachable default dev lo table 254 metric 4278198272\n";
             "timeout",
         ] {
             let managed = !end.starts_with("unmanaged");
-            let ctl = Arc::new(Ctl::new(LiveWifi::from_link(true, None, false, None, *b"IN")));
-            let sink = SupSink::new();
-            sink.forward_to(&ctl);
             let log = Arc::new(Mutex::new(Vec::new()));
-            let mut worker = Worker {
-                ctl: ctl.clone(),
-                radio: Box::new(FakeRadio {
-                    log: log.clone(),
-                    sink,
-                    scan: dual_band(Instant::now()).list,
-                    selection: 0,
-                    address_ready: None,
-                }),
-                pending: None,
-                reuse_done_at: None,
-                next_sample: None,
-                signal_sent: None,
-                fe: FeRecovery::default(),
-            };
+            let mut worker = fe_worker(log.clone());
+            let ctl = worker.ctl.clone();
             let mut packet = jreq(b"Home", KEY_PASSPHRASE, b"test-only", true).encode();
             if managed {
                 packet[105] |= 2;
@@ -7436,16 +7614,19 @@ unreachable default dev lo table 254 metric 4278198272\n";
                         assert!(ctl.wait_fe_lease(Duration::ZERO));
                         assert!(worker.fe.check.is_some());
                     }
-                    worker.fe.check = Some(Instant::now() - FE_STABILITY_CHECK);
-                    worker.sample();
-                    worker.sample();
+                    let (start, first) = worker.fe.check.unwrap();
+                    assert_eq!(first - start, FE_STABILITY_CHECK);
+                    worker.check_link(first - Duration::from_secs(1));
+                    worker.check_link(first);
+                    worker.check_link(first);
+                    worker.check_link(start + 2 * FE_STABILITY_CHECK);
                     worker.supplicant_event(SupEvent::Disconnected { code: 4 });
                     assert!(worker.pending.is_none());
                     let calls = log.lock().unwrap();
                     let count = |name| calls.iter().filter(|s| s.as_str() == name).count();
                     assert_eq!(count("reconnect"), 3);
                     assert_eq!(count("configure len=4"), 4);
-                    assert_eq!(count("stability"), 1);
+                    assert_eq!(count("stability"), 2);
                     assert_eq!(count("leave"), 1);
                 }
                 "unmanaged loss" | "died" => {
