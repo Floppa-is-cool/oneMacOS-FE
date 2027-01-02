@@ -112,7 +112,7 @@ impl Times {
 #[derive(Default)]
 pub(super) struct Cadence {
     previous: Option<(u16, u64, u64)>,
-    times: [[Times; 3]; 2],
+    times: [[Times; 5]; 2],
 }
 
 impl Cadence {
@@ -120,23 +120,29 @@ impl Cadence {
         self.previous = None;
     }
 
-    pub fn committed(&mut self, swap: u64, kms: u64) {
-        self.sample(ACTIVE.load(Ordering::Relaxed), swap, kms);
+    pub fn committed(&mut self, swap: u64, received: u64, kms: u64) {
+        self.sample(ACTIVE.load(Ordering::Relaxed), swap, received, kms);
     }
 
-    fn sample(&mut self, active: u64, swap: u64, kms: u64) {
+    fn sample(&mut self, active: u64, swap: u64, received: u64, kms: u64) {
         if !recent(active, kms / 1000) {
             self.boundary();
             return;
         }
-        // SwapEnd is optional on this wire. Never substitute receipt time.
-        let swap = if swap <= kms { swap } else { 0 };
+        // A FRAME retains its receipt time across retries. A mailbox replacement
+        // carries its own clock. Never substitute receipt for a missing SwapEnd.
+        let valid_rx = received != 0 && received <= kms;
+        let swap = if valid_rx && swap <= received { swap } else { 0 };
         let token = active as u16;
         if let Some((old, before, commit)) = self.previous.replace((token, swap, kms)) {
             if old == token && kms > commit {
-                let [guest, panel, latency] = &mut self.times[(token & 1) as usize];
+                let [guest, panel, latency, to_rx, from_rx] = &mut self.times[(token & 1) as usize];
                 panel.push(kms - commit);
+                if valid_rx {
+                    from_rx.push(kms - received);
+                }
                 if swap != 0 {
+                    to_rx.push(received - swap);
                     latency.push(kms - swap);
                     if before != 0 && swap > before {
                         guest.push(swap - before);
@@ -148,7 +154,7 @@ impl Cadence {
 
     pub fn report(&mut self) {
         for (kind, group) in ["drag", "scroll"].into_iter().zip(&mut self.times) {
-            for (stage, times) in ["swap", "kms", "swap-to-kms"].into_iter().zip(group) {
+            for (stage, times) in ["swap", "kms", "swap-to-kms", "swap-to-rx", "rx-to-kms"].into_iter().zip(group) {
                 if let Some(line) = times.summary(stage == "kms") {
                     logi!("ikernel: FE motion {} {} {}", kind, stage, line);
                 }
@@ -167,7 +173,7 @@ mod tests {
         let mut c = Cadence::default();
         let mut feed = |ms, rec: [u8; 20], swap| {
             let frame = [wire::time(ms * 1_000_000u64), rec].concat();
-            c.sample(m.update(&frame, true), swap * 1_000_000u64, ms * 1_000_000u64);
+            c.sample(m.update(&frame, true), swap * 1_000_000u64, ms * 1_000_000u64 - 500_000, ms * 1_000_000u64);
         };
         let drag = wire::pointer(1, true, 0.2, 0.3);
         let wheel = wire::wheel(0.5);
@@ -185,11 +191,32 @@ mod tests {
         assert_eq!(c.times[0][0].values, [10000]);
         assert_eq!(c.times[0][1].values, [12000]);
         assert_eq!(c.times[0][2].values, [4000]);
+        assert_eq!(c.times[0][3].values, [3500]);
+        assert_eq!(c.times[0][4].values, [500]);
         assert!(c.times[1][0].values.is_empty());
         assert_eq!(c.times[1][1].values, [22000, 20000]);
         assert_eq!(c.times[1][2].values, [1000]);
-        c.sample((811000 << 16) | 3, 0, 1_000_000_000);
+        assert_eq!(c.times[1][3].values, [500]);
+        assert_eq!(c.times[1][4].values, [500, 500]);
+        c.sample((811000 << 16) | 3, 0, 0, 1_000_000_000);
         assert!(c.previous.is_none());
+    }
+
+    #[test]
+    fn x520_motion_counts_receiver_wait_only_for_ordered_stamps_and_one_burst() {
+        let mut c = Cadence::default();
+        let active = (1000 << 16) | 2;
+        c.sample(active, 1_000_000, 1_500_000, 2_000_000);
+        c.sample(active, 3_000_000, 4_000_000, 12_000_000);
+        c.sample(active, 15_000_000, 14_000_000, 16_000_000);
+        c.sample(active, 18_000_000, 21_000_000, 20_000_000);
+        c.boundary();
+        c.sample(active, 22_000_000, 23_000_000, 24_000_000);
+        assert_eq!(c.times[0][0].values, [2000]);
+        assert_eq!(c.times[0][1].values, [10000, 4000, 4000]);
+        assert_eq!(c.times[0][2].values, [9000]);
+        assert_eq!(c.times[0][3].values, [1000]);
+        assert_eq!(c.times[0][4].values, [8000, 2000]);
     }
     #[test]
     fn x520_motion_nearest_rank_on_bounded_tail() {

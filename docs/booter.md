@@ -3289,8 +3289,10 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   buffer) and caches it by 64-bit buffer id; flips each `FRAME` via non-blocking atomic KMS with plane acquire fence
   (`IN_FENCE_FD`, falling back to Qualcomm `msm_drm`'s `input_fence`, resolved and logged once per plane) and
   CRTC/connector out-fence (`display::flip_dma_buf`), releasing the replaced frame via `RELEASED` carrying the replacing
-  commit's out-fence (or mailbox-skipping an older pending frame on `EBUSY` with its own acquire fence, clearing any
-  already-signaled `last_out_fence` to back off instead of spinning); destroys framebuffers and closes dma-buf fds on
+  commit's out-fence on Exynos. On `EBUSY`, a superseded frame goes back with its own acquire fence.
+  The receiver checks the current out-fence's status on readiness and uses a successful signal once.
+  Further busy retries without a fresh fence keep the 8 ms backoff. See [FE19 pacing](../fe/FE19-pacing.md).
+  The receiver destroys framebuffers and closes dma-buf fds on
   `FORGET`, disconnect, or stop (after restoring the dumb framebuffer). `ikernel-gpuhost` inspects Qualcomm gralloc's
   `private_handle_t` (`magic == 'gmsm'`, `PRIV_FLAGS_UBWC_ALIGNED`) matching Mesa Turnip's `u_gralloc_fallback.c` so
   UBWC buffers carry `DRM_FORMAT_MOD_QCOM_COMPRESSED` rather than `LINEAR`. No pixel is read, written, or copied on the

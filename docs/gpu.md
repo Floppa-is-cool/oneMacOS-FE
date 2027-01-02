@@ -3187,6 +3187,11 @@ compute pipeline still reported a missing storage texture format.
 
 ### Native GPU host release fences
 
+The [FE19 scanout receiver](../fe/FE19-pacing.md) handles an already-readable KMS
+out-fence and one that signals during the wait through the same single retry.
+On the SM-X520, the replacing commit's out-fence still protects the previous buffer.
+The FE motion report now separates time before and after the receiver accepts a frame.
+
 On the S24 Ultra, Boot 16 logged `release_fence=prev(sde_output_fence)`
 and 59 releases in 1.02 seconds with no release waits. The GPU host
 now keeps the single received fence inline, saving a heap allocation and

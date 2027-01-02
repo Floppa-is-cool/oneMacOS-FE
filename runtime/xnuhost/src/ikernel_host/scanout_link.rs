@@ -772,6 +772,7 @@ struct ShownFrame {
 struct PendingFrame {
     transfer: u32,
     swap_ns: u64,
+    received_ns: u64,
     buffer: u64,
     seq: u32,
     acquire_fence: Option<OwnedFd>,
@@ -934,6 +935,38 @@ impl Connection {
         self.on_screen.as_ref().filter(|frame| !frame.fence_signaled)?.out_fence.as_ref()
     }
 
+    // Let poll deliver even an already-readable fence. After its one wake, a
+    // second EBUSY has no fresh signal and uses the existing 8 ms backoff.
+    fn busy_poll(&mut self) -> (Option<libc::pollfd>, i32) {
+        if let Some(f) = self.pending_out_fence() {
+            (Some(libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 }), -1)
+        } else {
+            (None, self.busy_retry.timeout(std::time::Instant::now()))
+        }
+    }
+
+    // Keep the original descriptor for RELEASED even after consuming its wake.
+    fn busy_wake(&mut self, event: &libc::pollfd, backend: &dyn ScanoutBackend) -> std::io::Result<bool> {
+        if !self.waiting_busy
+            || event.revents == 0
+            || self.pending_out_fence().map(AsRawFd::as_raw_fd) != Some(event.fd)
+        {
+            return Ok(false);
+        }
+        // POLLIN can also mean a sync_file signaled an error. Query its status once
+        // here, instead of before every blocking poll when new FRAMEs arrive.
+        if event.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+            || event.revents & libc::POLLIN == 0
+            || !backend.fence_completed(event.fd)
+        {
+            return Err(std::io::Error::other("scanout out-fence failed during busy flip"));
+        }
+        if let Some(frame) = self.on_screen.as_mut() {
+            frame.fence_signaled = true;
+        }
+        Ok(true)
+    }
+
     fn retire_forgotten_if_inactive(&mut self, id: u64, backend: &mut dyn ScanoutBackend) {
         let still_active = self.on_screen.as_ref().is_some_and(|s| s.buffer == id)
             || self.pending.as_ref().is_some_and(|p| p.buffer == id);
@@ -1060,7 +1093,7 @@ impl Connection {
                     }
                 }
                 self.reap_retiring(backend);
-                self.motion.committed(p.swap_ns, now_ns);
+                self.motion.committed(p.swap_ns, p.received_ns, now_ns);
                 self.stats.maybe_log(ready.control.as_ref());
                 Ok(())
             }
@@ -1291,6 +1324,7 @@ impl Connection {
                 if let Some(old) = self.pending.replace(PendingFrame {
                     transfer,
                     swap_ns: pkt.time_ns,
+                    received_ns: xh_core::time::monotonic_ns(),
                     buffer: pkt.buffer,
                     seq: pkt.seq,
                     acquire_fence: fd,
@@ -1629,20 +1663,12 @@ fn receiver_main(
             fds[nfds] = libc::pollfd { fd: c.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             nfds += 1;
             if c.waiting_busy {
-                if let Some(f) = c.pending_out_fence() {
-                    if backend.fence_completed(f.as_raw_fd()) {
-                        // Already signaled: do not poll it again or poll() would return immediately in a 0-ms spin.
-                        if let Some(frame) = c.on_screen.as_mut() {
-                            frame.fence_signaled = true;
-                        }
-                        timeout_ms = c.busy_retry.timeout(std::time::Instant::now());
-                    } else {
-                        fence_slot = Some(nfds);
-                        fds[nfds] = libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-                        nfds += 1;
-                    }
-                } else {
-                    timeout_ms = c.busy_retry.timeout(std::time::Instant::now());
+                let (event, timeout) = c.busy_poll();
+                timeout_ms = timeout;
+                if let Some(event) = event {
+                    fence_slot = Some(nfds);
+                    fds[nfds] = event;
+                    nfds += 1;
                 }
             }
             if c.pending.is_some() {
@@ -1804,31 +1830,21 @@ fn receiver_main(
         }
 
         // Out-fence signaled (or fallback timeout elapsed) while a pending frame waited after EBUSY.
-        let (retry_busy, fence_ready) = match fence_slot {
-            Some(idx) => {
-                let ready_ev = fds[idx].revents != 0;
-                (ready_ev, ready_ev)
-            }
-            None => {
-                (conn.as_ref().is_some_and(|c| c.waiting_busy && c.busy_retry.due(std::time::Instant::now())), false)
-            }
-        };
-        if retry_busy {
-            let mut drop_conn = None;
-            if let Some(c) = conn.as_mut() {
-                if fence_ready {
-                    if let Some(frame) = c.on_screen.as_mut() {
-                        frame.fence_signaled = true;
-                    }
+        if let Some(c) = conn.as_mut().filter(|c| c.waiting_busy) {
+            let retry = match fence_slot {
+                Some(idx) => c.busy_wake(&fds[idx], &*backend),
+                None => Ok(c.busy_retry.due(std::time::Instant::now())),
+            };
+            let result = retry.and_then(|retry| {
+                if !retry {
+                    return Ok(());
                 }
                 c.waiting_busy = false;
                 let show = showing_flag.load(Ordering::Acquire) && backend.showing();
-                if let Err(e) = c.try_commit_pending(&mut *backend, show, &mut ready) {
-                    drop_conn = Some(format!("commit retry failed: {e}"));
-                }
-            }
-            if let Some(why) = drop_conn {
-                logi!("ikernel: scanout: connection ended ({})", why);
+                c.try_commit_pending(&mut *backend, show, &mut ready)
+            });
+            if let Err(why) = result {
+                logi!("ikernel: scanout: connection ended (commit retry failed: {})", why);
                 if let Some(old) = conn.take() {
                     old.teardown(&mut *backend, false);
                 }
@@ -2606,6 +2622,55 @@ mod tests {
     }
 
     #[test]
+    fn x520_busy_flip_uses_a_pre_signaled_fence_once_without_starting_the_timer() {
+        let (backend, state) = FakeBackend::new(90_000);
+        let mut c = Connection::new(dummy_fd(), Arc::new(AtomicBool::new(true)));
+        let fence = dummy_fd();
+        let fd = fence.as_raw_fd();
+        c.on_screen =
+            Some(ShownFrame { buffer: 1, seq: 1, shown_ns: 0, out_fence: Some(fence), fence_signaled: false });
+        c.waiting_busy = true;
+        let (event, timeout) = c.busy_poll();
+        assert_eq!(timeout, -1);
+        let mut poll = event.unwrap();
+        assert_eq!(poll.fd, fd);
+        // A socket-only wake must not query or consume this fence.
+        assert!(!c.busy_wake(&poll, &*backend).unwrap());
+        assert_eq!(state.0.lock().unwrap().fence_completed_checks, 0);
+        // SAFETY: the shown frame owns the descriptor for this poll.
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, 0) }, 1);
+        assert!(c.busy_wake(&poll, &*backend).unwrap());
+        assert!(c.busy_retry.0.is_none());
+        assert!(c.pending_out_fence().is_none());
+        assert!(!c.busy_wake(&poll, &*backend).unwrap());
+        let (event, timeout) = c.busy_poll();
+        assert!(event.is_none());
+        assert_eq!(timeout, 8);
+        assert_eq!(state.0.lock().unwrap().fence_completed_checks, 1);
+        assert_eq!(c.on_screen.as_ref().unwrap().out_fence.as_ref().unwrap().as_raw_fd(), fd);
+    }
+
+    #[test]
+    fn x520_busy_flip_rejects_stale_and_unsuccessful_fence_events() {
+        let (backend, _) = FakeBackend::new(90_000);
+        let mut c = Connection::new(dummy_fd(), Arc::new(AtomicBool::new(true)));
+        let fence = unsignaled_fd();
+        let fd = fence.as_raw_fd();
+        c.on_screen =
+            Some(ShownFrame { buffer: 1, seq: 1, shown_ns: 0, out_fence: Some(fence), fence_signaled: false });
+        c.waiting_busy = true;
+        let mut poll = libc::pollfd { fd: c.fd.as_raw_fd(), events: libc::POLLIN, revents: libc::POLLIN };
+        assert!(!c.busy_wake(&poll, &*backend).unwrap());
+        // Simulate sync_file POLLIN with status other than success.
+        poll.fd = fd;
+        assert!(c.busy_wake(&poll, &*backend).is_err());
+        signal_eventfd(fd);
+        poll.revents = libc::POLLIN | libc::POLLERR;
+        assert!(c.busy_wake(&poll, &*backend).is_err());
+        assert_eq!(c.pending_out_fence().unwrap().as_raw_fd(), fd);
+    }
+
+    #[test]
     fn pre_signaled_fence_on_ebusy_stops_polling_and_backs_off() {
         let sock = format!("@oneios-scanout-test-ebusy-spin-{}", std::process::id());
         let (backend, state) = FakeBackend::new(120_000);
@@ -2652,8 +2717,8 @@ mod tests {
                 s = state.1.wait(s).unwrap();
             }
             assert!(kms_owner.load(Ordering::Acquire));
-            // Force 3 consecutive EBUSY results on Frame 2. Observing completion on the first check must back
-            // off for 3 x 8 ms instead of busy-spinning at 0 ms.
+            // The first EBUSY takes the available signal. The other two must
+            // still wait 2 x 8 ms instead of busy-spinning at 0 ms.
             s.ebusy_flips_left = 3;
         }
 
@@ -2708,7 +2773,14 @@ mod tests {
             let dmabuf = dummy_fd();
             let fb = backend.import_buffer(dmabuf.as_raw_fd(), 10, 10, 40, 0, u32::from_le_bytes(*b"AB24"), 0).unwrap();
             c.buffers.insert(id, CachedBuffer { fb, _dmabuf: dmabuf });
-            c.pending = Some(PendingFrame { transfer: 0, swap_ns: 0, buffer: id, seq: id as u32, acquire_fence: None });
+            c.pending = Some(PendingFrame {
+                transfer: 0,
+                swap_ns: 0,
+                received_ns: 0,
+                buffer: id,
+                seq: id as u32,
+                acquire_fence: None,
+            });
             c.try_commit_pending(&mut *backend, true, &mut ready).unwrap();
             if id == 1 {
                 assert_eq!(c.on_screen.as_ref().unwrap().out_fence.as_ref().unwrap().as_raw_fd(), original);
